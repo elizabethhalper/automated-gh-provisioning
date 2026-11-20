@@ -5,6 +5,7 @@ from typer.testing import CliRunner
 
 from ghprov import cli
 from ghprov.identity.entra import EntraEmptyError
+from ghprov.identity.graph import GraphError
 from ghprov.models import Problem, Severity
 
 runner = CliRunner()
@@ -70,3 +71,39 @@ def test_empty_result_prints_the_full_explanation(monkeypatch: pytest.MonkeyPatc
     assert result.exit_code == 2
     assert "malformed_group_name" in result.output
     assert "typo in gh-org-a-membres" in result.output
+
+
+def stub_failing_source(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    class StubSource:
+        def __init__(self, *args: object, **kwargs: object) -> None: ...
+
+        def fetch_desired(self) -> None:
+            raise error
+
+    monkeypatch.setattr(cli, "EntraSource", StubSource)
+    monkeypatch.setattr(cli, "build_credential", lambda settings: object())
+    monkeypatch.setattr(cli, "graph_token_provider", lambda credential: lambda: "tok")
+
+
+ENV = {"ENTRA_TENANT_ID": "t", "ENTRA_CLIENT_ID": "c"}
+
+
+def test_any_ghprov_error_is_reported_once_with_its_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_failing_source(monkeypatch, GraphError("boom", status=500).add_context("reading group g"))
+
+    result = runner.invoke(cli.app, ["entra", "check", "--org", "org-a"], env=ENV)
+
+    assert result.exit_code == 2
+    assert "Error: reading group g: boom" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_unexpected_exceptions_are_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_failing_source(monkeypatch, RuntimeError("a real bug"))
+
+    result = runner.invoke(cli.app, ["entra", "check", "--org", "org-a"], env=ENV)
+
+    assert isinstance(result.exception, RuntimeError)
+    assert result.exit_code != 2

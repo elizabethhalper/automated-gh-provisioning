@@ -7,8 +7,8 @@ from azure.core.credentials import AccessToken
 from azure.core.exceptions import ClientAuthenticationError
 from pydantic import SecretStr
 
+from ghprov.errors import ConfigError
 from ghprov.identity.auth import (
-    ConfigError,
     CredentialError,
     EntraSettings,
     build_credential,

@@ -331,6 +331,13 @@ The adapter ([src/ghprov/identity/entra.py](src/ghprov/identity/entra.py)) is re
 - Any Graph error while reading a group aborts the run rather than returning partial state.
 - Problems with severity `error` exclude their org. `ghprov entra check` exits non-zero on them.
 
+### Error handling convention
+
+- **Fatal failures are exceptions** that inherit from `GhprovError` ([errors.py](src/ghprov/errors.py)). Raise one with a message that says what happened and what to check. Add context as it travels up with `with error_context("what we were doing"):` instead of rebuilding the exception.
+- **Non-fatal findings are `Problem`s** (see [models.py](src/ghprov/models.py)). They are collected and reported at the end, and `error`-severity ones exclude their org.
+- **Translate third-party errors where they occur** (for example `azure` or `httpx` into `CredentialError` or `GraphError`), so they never leak upward.
+- **Commands never catch `GhprovError`.** One boundary in [cli.py](src/ghprov/cli.py) prints it and sets the exit code. Anything that isn't a `GhprovError` is a bug and keeps its traceback.
+
 ## Roadmap
 
 Suggested build order. Done so far: step 1, step 4 (Entra adapter), the shared models from step 2, and `ghprov entra check` from step 7.

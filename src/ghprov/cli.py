@@ -2,34 +2,38 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
-from pydantic import ValidationError
+from typer.core import TyperGroup
 
-from ghprov.identity.auth import (
-    ConfigError,
-    EntraSettings,
-    build_credential,
-    graph_token_provider,
-)
-from ghprov.identity.entra import EntraEmptyError, EntraSource
-from ghprov.identity.graph import GraphClient, GraphError
+from ghprov.errors import GhprovError
+from ghprov.identity.auth import build_credential, graph_token_provider, load_settings
+from ghprov.identity.entra import EntraSource
+from ghprov.identity.graph import GraphClient
 from ghprov.models import Severity
 
-app = typer.Typer(no_args_is_help=True, help="Entra-driven GitHub org provisioning.")
+
+class _ErrorBoundaryGroup(TyperGroup):
+    """The one place expected failures become a message and an exit code.
+
+    Commands don't catch GhprovError themselves. Anything that isn't a GhprovError is a bug
+    and keeps its traceback.
+    """
+
+    def invoke(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return super().invoke(*args, **kwargs)
+        except GhprovError as exc:
+            typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(exc.exit_code) from exc
+
+
+app = typer.Typer(
+    cls=_ErrorBoundaryGroup, no_args_is_help=True, help="Entra-driven GitHub org provisioning."
+)
 entra_app = typer.Typer(no_args_is_help=True, help="Inspect the Entra identity source.")
 app.add_typer(entra_app, name="entra")
-
-
-def _format_config_errors(exc: ValidationError) -> str:
-    """List each bad setting with its reason, without echoing values (they may be secrets)."""
-    lines = ["Invalid configuration:"]
-    for error in exc.errors():
-        name = f"ENTRA_{str(error['loc'][0]).upper()}"
-        reason = "is required but not set" if error["type"] == "missing" else error["msg"]
-        lines.append(f"  - {name}: {reason}")
-    return "\n".join(lines)
 
 
 @entra_app.command("check")
@@ -44,24 +48,15 @@ def entra_check(
     ],
 ) -> None:
     """Read Entra groups and print what would be treated as desired state."""
-    try:
-        settings = EntraSettings()  # values come from the environment
-        credential = build_credential(settings)
-        client = GraphClient(graph_token_provider(credential))
-        source = EntraSource(
-            client,
-            org,
-            email_attribute=settings.email_attribute,
-            include_guests=settings.include_guests,
-            group_prefix=settings.group_prefix,
-        )
-        state = source.fetch_desired()
-    except ValidationError as exc:
-        typer.secho(_format_config_errors(exc), fg=typer.colors.RED, err=True)
-        raise typer.Exit(2) from exc
-    except (ConfigError, GraphError, EntraEmptyError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(2) from exc
+    settings = load_settings()
+    client = GraphClient(graph_token_provider(build_credential(settings)))
+    state = EntraSource(
+        client,
+        org,
+        email_attribute=settings.email_attribute,
+        include_guests=settings.include_guests,
+        group_prefix=settings.group_prefix,
+    ).fetch_desired()
 
     for name, desired in sorted(state.orgs.items()):
         admins = sum(1 for role in desired.roles.values() if role == "admin")

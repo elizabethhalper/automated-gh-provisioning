@@ -15,17 +15,15 @@ from azure.identity import (
     ClientAssertionCredential,
     ClientSecretCredential,
 )
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from ghprov.errors import ConfigError
 
 GRAPH_SCOPE = "https://graph.microsoft.com/.default"
 GITHUB_OIDC_AUDIENCE = "api://AzureADTokenExchange"
 
 AuthMethod = Literal["auto", "secret", "certificate", "github_oidc"]
-
-
-class ConfigError(Exception):
-    pass
 
 
 class CredentialError(ConfigError):
@@ -46,6 +44,20 @@ class EntraSettings(BaseSettings):
     email_attribute: Literal["mail", "userPrincipalName"] = "mail"
     include_guests: bool = False
     group_prefix: str = "gh-"
+
+
+def load_settings() -> EntraSettings:
+    """Load settings from the environment, turning validation failures into a ConfigError."""
+    try:
+        return EntraSettings()
+    except ValidationError as exc:
+        # Show each bad setting with its reason, but never echo values (they may be secrets).
+        lines = ["Invalid configuration:"]
+        for error in exc.errors():
+            name = f"ENTRA_{str(error['loc'][0]).upper()}"
+            reason = "is required but not set" if error["type"] == "missing" else error["msg"]
+            lines.append(f"  - {name}: {reason}")
+        raise ConfigError("\n".join(lines)) from exc
 
 
 def resolve_auth_method(

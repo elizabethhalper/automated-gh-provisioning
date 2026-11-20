@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable
 from typing import Any, Literal
 
+from ghprov.errors import GhprovError, error_context
 from ghprov.identity.graph import GraphError, GraphReader
 from ghprov.identity.naming import (
     GroupKind,
@@ -21,7 +21,7 @@ _GROUP_SELECT = "id,displayName,securityEnabled,groupTypes"
 _USER_SELECT = "id,displayName,mail,userPrincipalName,accountEnabled,userType"
 
 
-class EntraEmptyError(Exception):
+class EntraEmptyError(GhprovError):
     """No manageable org was found. Fail closed rather than plan mass removals.
 
     The message already lists every problem; `problems` is kept for programmatic use.
@@ -30,15 +30,6 @@ class EntraEmptyError(Exception):
     def __init__(self, message: str, problems: list[Problem]) -> None:
         super().__init__(message)
         self.problems = problems
-
-
-@contextmanager
-def _graph_context(action: str) -> Iterator[None]:
-    """Prefix Graph errors with what we were doing, keeping the exception type."""
-    try:
-        yield
-    except GraphError as exc:
-        raise type(exc)(f"{action}: {exc}", status=exc.status, code=exc.code) from exc
 
 
 class EntraSource:
@@ -102,7 +93,7 @@ class EntraSource:
         self, problems: list[Problem], excluded: set[str]
     ) -> dict[GroupRef, tuple[str, str]]:
         safe_prefix = self._prefix.replace("'", "''")
-        with _graph_context(f"Failed to list Entra groups starting with '{self._prefix}'"):
+        with error_context(f"Failed to list Entra groups starting with '{self._prefix}'"):
             raw_groups = list(
                 self._client.get_paged(
                     "/groups",
@@ -219,7 +210,7 @@ class EntraSource:
         reported: set[tuple[str, str]],
     ) -> set[str]:
         # API errors propagate on purpose: a partially read group must never reach the diff.
-        with _graph_context(f"Failed to read members of group '{group_name}' (id {group_id})"):
+        with error_context(f"Failed to read members of group '{group_name}' (id {group_id})"):
             raw_members = list(
                 self._client.get_paged(
                     f"/groups/{group_id}/transitiveMembers/microsoft.graph.user",

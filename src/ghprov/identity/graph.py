@@ -9,11 +9,13 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ghprov.errors import GhprovError
+
 GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
 _RETRY_STATUSES = frozenset({429, 503, 504})
 
 
-class GraphError(Exception):
+class GraphError(GhprovError):
     def __init__(self, message: str, *, status: int | None = None, code: str | None = None):
         super().__init__(message)
         self.status = status
