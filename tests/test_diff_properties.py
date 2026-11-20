@@ -63,11 +63,13 @@ def worlds(draw: st.DrawFn) -> tuple[DesiredState, ActualState]:
         for login in logins:
             # Sometimes point at another person, so shared and ambiguous matches are generated.
             owner = people[PEOPLE[draw(st.integers(0, len(PEOPLE) - 1))]]
-            choice = draw(st.sampled_from(["none", "email", "upn"]))
+            choice = draw(st.sampled_from(["none", "email", "upn", "opaque"]))
             if choice == "email" and owner.email:
                 identities[login] = MemberIdentity(name_id=owner.email)
             elif choice == "upn":
                 identities[login] = MemberIdentity(username=owner.user_principal_name)
+            elif choice == "opaque":
+                identities[login] = MemberIdentity(name_id=f"emp-{login}")
         invitations = []
         for number, person in enumerate(people.values()):
             kind = draw(st.sampled_from(["none", "pending", "failed"]))

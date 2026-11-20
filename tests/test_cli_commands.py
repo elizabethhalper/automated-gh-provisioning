@@ -13,6 +13,7 @@ from ghprov.models import (
     DesiredOrg,
     DesiredState,
     Invitation,
+    MemberIdentity,
     Person,
     Problem,
     Role,
@@ -324,3 +325,90 @@ def test_status_lists_invitations_read_only(monkeypatch: pytest.MonkeyPatch) -> 
     assert "org-a: 1 pending, 0 failed" in result.output
     assert "jane@corp.com" in result.output
     assert world.writes == []
+
+
+# ---- match ----------------------------------------------------------------------------
+
+
+def install_match(
+    monkeypatch: pytest.MonkeyPatch, problems: list[Problem] | None = None
+) -> list[bool]:
+    desired = DesiredState(
+        people=people("jane", "sam"),
+        orgs={
+            "org-a": DesiredOrg(roles={"jane": Role.MEMBER, "sam": Role.MEMBER}),
+            "org-only-entra": DesiredOrg(roles={"jane": Role.MEMBER}),
+        },
+    )
+    actual = ActualState(
+        orgs={
+            "org-a": ActualOrg(
+                members={"jane-gh": Role.MEMBER, "sam-gh": Role.MEMBER},
+                member_identities={
+                    "jane-gh": MemberIdentity(name_id="jane@corp.com"),
+                    "sam-gh": MemberIdentity(name_id="E1002"),
+                },
+            )
+        },
+        problems=problems or [],
+    )
+    write_clients: list[bool] = []
+
+    class Identity:
+        def fetch_desired(self) -> DesiredState:
+            return desired
+
+    def github(*, allow_writes: bool) -> FakeGitHub:
+        write_clients.append(allow_writes)
+        return FakeGitHub(actual, allow_writes, [], None)
+
+    monkeypatch.setattr(cli, "_identity_source", lambda orgs: Identity())
+    monkeypatch.setattr(cli, "_github_orgs", github)
+    return write_clients
+
+
+def test_match_shows_both_sides_and_is_read_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    write_clients = install_match(monkeypatch)
+
+    result = runner.invoke(cli.app, ["match", *ARGS])
+
+    assert result.exit_code == 0
+    assert "org-a: 2 GitHub member(s), 2 with a linked SAML identity, 1 matched" in result.output
+    assert "sam-gh (member): not matched" in result.output
+    assert "GitHub holds: NameID=e1002" in result.output
+    assert "sam@corp.com (wanted as member): not matched" in result.output
+    assert "None of the values is email-like" in result.output
+    assert "jane-gh (member): matched" not in result.output
+    assert write_clients == [False]
+
+
+def test_match_all_and_filters(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_match(monkeypatch)
+
+    everything = runner.invoke(cli.app, ["match", *ARGS, "--all"])
+    only_jane = runner.invoke(cli.app, ["match", *ARGS, "--login", "jane-gh"])
+    only_sam = runner.invoke(cli.app, ["match", *ARGS, "--person", "sam@corp.com"])
+
+    assert "jane-gh (member): matched to jane@corp.onmicrosoft.com" in everything.output
+    assert "sam-gh" in everything.output
+    assert "jane-gh (member): matched" in only_jane.output
+    assert "sam-gh" not in only_jane.output
+    # sam-gh's identifier (an opaque ID) shares no name with sam@corp.com, so it isn't a candidate
+    assert "sam@corp.com (wanted as member): not matched" in only_sam.output
+    assert "sam-gh" not in only_sam.output
+    assert "jane-gh" not in only_sam.output
+
+
+def test_match_names_orgs_it_could_not_compare_and_exits_1_on_read_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = Problem(severity=Severity.ERROR, code="read_failed", message="org-x broke", org="org-x")
+    install_match(monkeypatch, [error])
+
+    result = runner.invoke(cli.app, ["match", *ARGS])
+
+    assert result.exit_code == 1
+    assert "Not compared (only read on one side" in result.output
+    assert "org-only-entra" in result.output
+    assert "[error] org-x: read_failed: org-x broke" in result.output
+    assert "org-a: 2 GitHub member(s)" in result.output  # the healthy org is still explained

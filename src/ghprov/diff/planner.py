@@ -10,9 +10,10 @@ Contracts this relies on:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from ghprov.diff.actions import Action, AddToTeamAction, InviteAction, Plan, SetRoleAction
-from ghprov.diff.matching import MatchAttribute, match_people
+from ghprov.diff.matching import MatchAttribute, match_people, person_keys
 from ghprov.models import (
     ActualOrg,
     ActualState,
@@ -88,10 +89,12 @@ class _OrgPlanner:
         self.people = people
         self.options = options
         self.matching = match_people(people, have.member_identities, options.match_on)
+        self._mismatch = self._identity_mismatch()
 
         self.actions: list[Action] = []
         self.problems: list[Problem] = []
         self._invites: list[InviteAction] = []
+        self._held: list[str] = []
         self._pending_people: list[str] = []
         self._unloaded_teams: set[str] = set()
 
@@ -115,6 +118,7 @@ class _OrgPlanner:
         for person_id in sorted(self.want.roles, key=self._sort_key):
             self._plan_person(person_id)
 
+        self._report_identity_mismatch()
         self._cap_invites()
         self._report_pending()
         self._report_unmanaged_members()
@@ -223,6 +227,11 @@ class _OrgPlanner:
             if failed is not None
             else "not a member of the org"
         )
+        if self._mismatch == "opaque":
+            # Matching can't work for this org, so we can't tell new people from existing members.
+            self._held.append(person.user_principal_name)
+            return
+
         slugs = tuple(slug for slug in self._team_slugs(person_id) if slug in self.have.teams)
         self._invites.append(
             InviteAction(
@@ -237,6 +246,70 @@ class _OrgPlanner:
         )
 
     # ---- org-level findings ------------------------------------------------------------
+
+    def _identity_mismatch(self) -> Literal["opaque", "email_like"] | None:
+        """Whether linked SAML identities exist but none matches any Entra person.
+
+        "opaque" means no identifier looks like an email address, so Oracle is almost certainly
+        sending something else (an employee ID, say) and matching can never work. "email_like"
+        means they look like emails but match nobody, which is also what a brand-new org looks
+        like when only an owner who isn't in the Entra groups has signed in. Only "opaque" is
+        treated as broken, so a new org can still get its first invitations.
+        """
+        identities = self.have.member_identities
+        if not identities or not self.want.roles:
+            return None
+        if self.matching.login_by_person or self.matching.ambiguous:
+            return None  # at least one match, so matching works
+        identifiers = {i for identity in identities.values() for i in identity.identifiers()}
+        return "email_like" if any("@" in i for i in identifiers) else "opaque"
+
+    def _report_identity_mismatch(self) -> None:
+        if self._mismatch is None:
+            return
+        github_examples = _examples(
+            sorted(
+                i
+                for identity in self.have.member_identities.values()
+                for i in identity.identifiers()
+            )
+        )
+        entra_examples = _examples(
+            [
+                value
+                for person_id in sorted(self.want.roles, key=self._sort_key)[:3]
+                for value in sorted(person_keys(self.people[person_id], self.options.match_on))
+            ]
+        )
+        linked = len(self.have.member_identities)
+        shared = (
+            f"{linked} member(s) of '{self.org}' have a linked SAML identity, but none matches "
+            "any Entra person. Matching compares only the Entra email and UPN, on purpose, so "
+            f"nothing was guessed. GitHub holds values like {github_examples} (shown lowercased). "
+            f"Entra has values "
+            f"like {entra_examples}."
+        )
+        if self._mismatch == "opaque":
+            self._add(
+                Severity.WARNING,
+                "saml_identifiers_do_not_match",
+                f"{shared} The GitHub values are not email-like, so Oracle most likely sends "
+                "something other than the email or UPN (such as an employee ID) as the SAML "
+                "NameID. Ask the identity team to send the email or UPN, or extend matching to "
+                f"another attribute. {len(self._held)} invitation(s) for this org are held back "
+                "until matching works. Nothing was removed. Run "
+                f"`ghprov match --org {self.org}` to compare both sides in detail.",
+            )
+        else:
+            self._add(
+                Severity.WARNING,
+                "saml_identifiers_do_not_match",
+                f"{shared} Either these members are not in this org's Entra groups, or Oracle "
+                "sends a different address (another domain or alias) than Entra's email and UPN. "
+                "People who are already members may be planned for an invitation; apply treats "
+                "GitHub's 'already a member' response as a skip. Nothing was removed. Run "
+                f"`ghprov match --org {self.org}` to compare both sides in detail.",
+            )
 
     def _cap_invites(self) -> None:
         cap = self.options.max_invites_per_org
@@ -293,7 +366,8 @@ class _OrgPlanner:
                 "unmatched_members",
                 f"{len(unmatched)} GitHub member(s) could not be matched to an Entra person "
                 f"({_summarize(unmatched)}). They have no linked SAML identity, or it matches "
-                "nobody in Entra. They are left alone.",
+                f"nobody in Entra. They are left alone. Run `ghprov match --org {self.org}` to "
+                "see why.",
             )
 
     def _report_team_drift(self) -> None:
@@ -352,3 +426,9 @@ def _problem(severity: Severity, code: str, message: str, org: str) -> Problem:
 def _summarize(items: list[str], limit: int = 5) -> str:
     shown = ", ".join(items[:limit])
     return f"{shown} and {len(items) - limit} more" if len(items) > limit else shown
+
+
+def _examples(values: list[str], limit: int = 3) -> str:
+    """A few distinct values for a message, in a stable order."""
+    distinct = list(dict.fromkeys(values))[:limit]
+    return ", ".join(f"`{value}`" for value in distinct) or "(none)"

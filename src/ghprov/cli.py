@@ -20,6 +20,7 @@ from ghprov.apply.engine import (
     ensure_within_cap,
 )
 from ghprov.config import load_settings
+from ghprov.diff.explain import explain
 from ghprov.diff.planner import PlanOptions
 from ghprov.errors import GhprovError
 from ghprov.github.app import GitHubAppClients, GitHubAppSettings
@@ -32,6 +33,7 @@ from ghprov.pipeline import Snapshot, build_snapshot
 from ghprov.report import (
     action_line,
     has_errors,
+    match_lines,
     plan_json,
     plan_summary_line,
     problem_line,
@@ -285,6 +287,38 @@ def apply_command(
     _write_outputs(snapshot, result, json_path, summary, github_output)
     if failed:
         raise typer.Exit(1)
+
+
+@app.command("match")
+def match_command(
+    org: OrgOption,
+    show_all: Annotated[
+        bool, typer.Option("--all", help="Also list members and people that matched.")
+    ] = False,
+    login: Annotated[
+        str | None, typer.Option("--login", help="Only this GitHub login (matched or not).")
+    ] = None,
+    person: Annotated[
+        str | None,
+        typer.Option("--person", help="Only this Entra person: email, UPN or object ID."),
+    ] = None,
+) -> None:
+    """Show what GitHub holds for each member next to what Entra has (read-only).
+
+    Use it when a person doesn't match. It never changes how matching works: the hints it
+    prints are for you, not for the tool.
+    """
+    snapshot = _snapshot(org, 50, False)
+    for line in match_lines(
+        explain(snapshot.desired, snapshot.actual), show_all=show_all, login=login, person=person
+    ):
+        typer.echo(line)
+    skipped = sorted(set(snapshot.desired.orgs) ^ set(snapshot.actual.orgs))
+    if skipped:
+        typer.echo(
+            f"Not compared (only read on one side, see the problems below): {', '.join(skipped)}"
+        )
+    _print_problems([*snapshot.desired.problems, *snapshot.actual.problems])
 
 
 @app.command("status")

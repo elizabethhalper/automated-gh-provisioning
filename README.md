@@ -115,6 +115,7 @@ GitHub accounts are personal, users sign in through Oracle, and group data comes
 | 24 | **`apply` refuses a plan of more than 100 actions** (`--max-actions`), before writing anything. | Guards against an accidentally broad Entra group sending a flood of invitations. |
 | 25 | **Scheduled runs only plan.** Applying is manual, behind a required-reviewer environment. | No change reaches GitHub without a person approving it, until trust is built. |
 | 26 | **The first failure in an org stops that org's remaining actions**, and other orgs carry on. | A rate limit or the invitation cap would just repeat. Orgs are independent. |
+| 27 | **If linked SAML identities exist but none matches any Entra person, warn and hold that org's invitations** (only when the identifiers aren't email-like). | Matching is exact by design, so when Oracle sends something else the tool stops and explains instead of inviting existing members. |
 
 The apply engine, CLI and workflow have their own decision log in [src/ghprov/apply/README.md](src/ghprov/apply/README.md).
 
@@ -176,6 +177,8 @@ Because accounts are personal, the mapping from an Entra user to a GitHub login 
 4. **Unmatched members are never removed.** A member with no linked SAML identity is reported as unmatched and left alone.
 
 The model keeps every identifier GitHub has (`NameID`, username, emails) instead of picking one, because which of them equals the Entra email or UPN depends on how Oracle sends it. That is still to be confirmed.
+
+**If Oracle doesn't send the email or UPN, matching fails on purpose.** Only the Entra email and UPN are compared, and nothing is guessed. When an org has linked SAML identities but none matches anyone, the plan raises `saml_identifiers_do_not_match`. It shows examples from both sides and the likely cause. If the GitHub values aren't email-like (for example employee IDs), invitations for that org are held back until matching works. Nothing is removed. The fix is for the identity team to send the email or UPN as the `NameID`, or to extend matching to another attribute, which is a code change.
 
 ### Rollout: provision-only first
 
@@ -252,6 +255,7 @@ $ ghprov status --org org-a                    # pending and failed invitations,
 | `plan` | Reads Entra and GitHub and prints the plan and every problem. Read-only. `--json`, `--summary` and `--github-output` write the plan, a Markdown summary and Actions outputs. |
 | `apply` | Does the same, then checks the plan is safe and writes it. Asks for confirmation unless `--yes`. `--expect-plan-hash` refuses a plan that differs from the reviewed one, `--max-actions` (default 100) refuses a plan that is too large, and `--audit-log` records each action. |
 | `status` | Pending and failed invitations per org with their age, to spot people who never accept. Read-only. |
+| `match` | Shows what GitHub holds for each member (NameID, username, emails) next to what Entra has, with hints for why a match failed. Read-only. See [Diagnosing a failed match](src/ghprov/diff/README.md#diagnosing-a-failed-match). |
 | `entra check`, `github check` | Verify access to each system and show what was read. |
 
 Exit codes: **0** success, **1** the run finished but something is wrong (an org couldn't be read, or an action failed), **2** the run was refused or failed outright (bad config, a changed plan, a plan over the limit).
@@ -309,7 +313,7 @@ These came from the planning conversation and haven't been independently verifie
 
 ## Open questions and items to verify
 
-1. **Identity match key.** Compare an existing user's SAML identity in GitHub (`externalIdentities` `NameID`) with their Entra `mail` and UPN to decide the matching attribute.
+1. **Identity match key.** Compare an existing user's SAML identity in GitHub (`externalIdentities` `NameID`) with their Entra `mail` and UPN to decide the matching attribute. Matching is strict by design. If Oracle sends neither, the plan warns (`saml_identifiers_do_not_match`) and holds that org's invitations instead of guessing. Run `ghprov match` against the test org after the first user signs in through SSO. It shows the identifiers GitHub holds next to the Entra values, which tells you which case you are in.
 2. **Confirm Entra is authoritative.** Ask the identity team which system owns group membership, then spot-check a user's Entra groups against what they receive through SSO.
 3. **Oracle SAML and SCIM compatibility.** Our conclusion that SCIM won't work is inferred from GitHub's docs, not tested. Reconfirm with GitHub Support if the decision is ever revisited.
 4. **Invitation specifics.** Verify the invitation expiry period and the daily invitation limit that apply to our plan.
@@ -411,6 +415,7 @@ export GHPROV_ORGS="org-a org-b"
 .venv/bin/ghprov plan                       # what would change
 .venv/bin/ghprov plan --json plan.json      # and save it
 .venv/bin/ghprov status                     # pending and failed invitations
+.venv/bin/ghprov match                      # why did (or didn't) people match? GitHub vs Entra, side by side
 .venv/bin/ghprov apply --audit-log audit.jsonl   # asks to confirm, then writes
 ```
 
