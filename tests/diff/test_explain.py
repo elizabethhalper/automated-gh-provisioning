@@ -1,9 +1,11 @@
 """The explanation must agree with the planner's matching, and hints must stay hints."""
 
+import pytest
+
 from ghprov.diff.actions import InviteAction
 from ghprov.diff.explain import MemberRow, OrgExplanation, PersonRow, explain
 from ghprov.diff.matching import match_people
-from ghprov.diff.planner import PlanOptions, build_plan
+from ghprov.diff.planner import build_plan
 from ghprov.models import (
     ActualOrg,
     ActualState,
@@ -13,7 +15,7 @@ from ghprov.models import (
     MemberIdentity,
     Role,
 )
-from test_diff import actual, desired, ident, person
+from tests.factories import actual, desired, ident, person
 
 
 def one(*people: str, roles: dict[str, Role] | None = None) -> DesiredState:
@@ -79,42 +81,41 @@ def test_every_identifier_github_holds_is_listed_with_its_label() -> None:
     )
 
 
-def test_an_opaque_id_is_called_out() -> None:
-    result = explanation(
-        one("sam"),
-        actual(members={"sam-gh": Role.MEMBER}, identities={"sam-gh": ident("E1002")}),
-    )
-
-    row = member(result, "sam-gh")
-    assert row.status == "unmatched"
-    assert "None of the values is email-like" in (row.note or "")
-    assert "ID instead of the email or UPN" in (row.note or "")
-
-
-def test_a_username_that_is_the_name_part_of_the_email_is_called_out() -> None:
-    result = explanation(
-        one("amy"),
-        actual(
-            members={"amy-gh": Role.MEMBER}, identities={"amy-gh": ident("amy", username="amy")}
+@pytest.mark.parametrize(
+    ("pid", "github_id", "member_note", "person_note"),
+    [
+        # Oracle sends an employee ID instead of the email or UPN.
+        ("sam", ident("E1002"), ["None of the values is email-like", "ID instead of the"], None),
+        # Oracle sends the username, which is the name part of the email.
+        (
+            "amy",
+            ident("amy", username="amy"),
+            ["equals the part before the @ of Entra email `amy@corp.com`", "username instead of"],
+            "amy-gh",
         ),
-    )
-
-    note = member(result, "amy-gh").note or ""
-    assert "equals the part before the @ of Entra email `amy@corp.com`" in note
-    assert "username instead of the email or UPN" in note
-    assert "amy-gh" in (person_row(result, "amy").note or "")
-
-
-def test_the_same_name_in_a_different_domain_is_called_out() -> None:
+        # Same name, different domain.
+        (
+            "kim",
+            ident("kim@contoso.com"),
+            ["same name as Entra email `kim@corp.com` but a different domain"],
+            "`kim@contoso.com`",
+        ),
+    ],
+)
+def test_the_likely_cause_of_a_failed_match_is_called_out(
+    pid: str, github_id: MemberIdentity, member_note: list[str], person_note: str | None
+) -> None:
+    login = f"{pid}-gh"
     result = explanation(
-        one("kim"),
-        actual(members={"kim-gh": Role.MEMBER}, identities={"kim-gh": ident("kim@contoso.com")}),
+        one(pid), actual(members={login: Role.MEMBER}, identities={login: github_id})
     )
 
-    assert "same name as Entra email `kim@corp.com` but a different domain" in (
-        member(result, "kim-gh").note or ""
-    )
-    assert "`kim@contoso.com`" in (person_row(result, "kim").note or "")
+    row = member(result, login)
+    assert row.status == "unmatched"
+    for expected in member_note:
+        assert expected in (row.note or "")
+    if person_note:
+        assert person_note in (person_row(result, pid).note or "")
 
 
 def test_hints_never_change_the_matching() -> None:
@@ -231,7 +232,7 @@ def test_match_attributes_follow_the_options() -> None:
     state = one("jane")
     current = actual(members={"j": Role.MEMBER}, identities={"j": ident("jane@corp.com")})
 
-    result = explain(state, current, PlanOptions(match_on=("upn",)))[0]
+    result = explain(state, current, ("upn",))[0]
 
     assert result.match_on == ("upn",)
     assert person_row(result, "jane").keys == (("UPN", "jane@corp.onmicrosoft.com"),)

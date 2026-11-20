@@ -11,8 +11,7 @@ from ghprov.errors import ConfigError
 from ghprov.github.app import GitHubAppClients, GitHubAppSettings
 from ghprov.github.client import GitHubOrgs
 from ghprov.github.errors import AppNotInstalledError, GitHubAuthError
-
-API = "https://api.github.com"
+from tests.github.mocks import API, mock_org, saml_identity
 
 
 def make_pem() -> str:
@@ -147,8 +146,6 @@ def test_missing_private_key_settings_are_explained(tmp_path: Path) -> None:
 
 @respx.mock
 def test_org_reads_use_a_per_installation_token_end_to_end() -> None:
-    from test_github_client import mock_org, saml_identity
-
     respx.get(f"{API}/app/installations").mock(
         return_value=httpx.Response(200, json=[installation(11, "org-a")])
     )

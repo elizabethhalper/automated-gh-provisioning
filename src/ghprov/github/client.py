@@ -11,11 +11,10 @@ from ghprov.errors import GhprovError
 from ghprov.github.app import GitHubAppClients, GitHubClient
 from ghprov.github.errors import (
     AppNotInstalledError,
-    GitHubError,
-    GitHubNotFoundError,
     WriteDisabledError,
     github_errors,
 )
+from ghprov.github.saml import read_saml_identities
 from ghprov.models import (
     ActualOrg,
     ActualState,
@@ -24,29 +23,11 @@ from ghprov.models import (
     MemberIdentity,
     Problem,
     Role,
-    Severity,
+    error,
+    warning,
 )
 
 ClientProvider = Callable[[str], GitHubClient]
-
-# Organization-level SAML only. GitHub documents this field as visible to a GitHub App whose
-# installation token has Members read or write. For enterprise-level SAML the identities live
-# on the enterprise instead, and Apps cannot read them.
-_SAML_IDENTITIES_QUERY = """
-query($org: String!, $cursor: String) {
-  organization(login: $org) {
-    samlIdentityProvider {
-      externalIdentities(first: 100, after: $cursor) {
-        pageInfo { hasNextPage endCursor }
-        nodes {
-          user { login }
-          samlIdentity { nameId username emails { value } }
-        }
-      }
-    }
-  }
-}
-"""
 
 _INVITE_CAP_HINT = (
     "If this is the invitation cap, GitHub allows 50 invitations per org per 24 hours "
@@ -98,12 +79,7 @@ class GitHubOrgs:
                     "app_not_installed" if isinstance(exc, AppNotInstalledError) else "read_failed"
                 )
                 state.problems.append(
-                    Problem(
-                        severity=Severity.ERROR,
-                        code=code,
-                        message=f"Org '{org}' was not read and will not be managed: {exc}",
-                        org=org,
-                    )
+                    error(code, f"Org '{org}' was not read and will not be managed: {exc}", org=org)
                 )
         return state
 
@@ -116,10 +92,9 @@ class GitHubOrgs:
         )
         if not actual.members:
             problems.append(
-                Problem(
-                    severity=Severity.WARNING,
-                    code="no_members_visible",
-                    message=f"Org '{org}' returned no members. Either it is empty or the app "
+                warning(
+                    "no_members_visible",
+                    f"Org '{org}' returned no members. Either it is empty or the app "
                     "cannot see its members (check the Organization 'Members' permission).",
                     org=org,
                 )
@@ -163,10 +138,9 @@ class GitHubOrgs:
                 teams[team.slug] = ActualTeam(id=team.id, slug=team.slug, members=members)
         for slug in sorted(wanted_slugs - teams.keys()):
             problems.append(
-                Problem(
-                    severity=Severity.WARNING,
-                    code="team_not_found",
-                    message=f"Team '{slug}' is in Entra but does not exist in org '{org}'. Teams "
+                warning(
+                    "team_not_found",
+                    f"Team '{slug}' is in Entra but does not exist in org '{org}'. Teams "
                     "are never created automatically; create it in GitHub.",
                     org=org,
                 )
@@ -179,13 +153,12 @@ class GitHubOrgs:
         """Best effort: a failure here must not block invites, so it only warns."""
         try:
             with github_errors(f"Failed to read SAML identities of org '{org}'"):
-                identities = _read_saml_identities(gh, org)
+                identities = read_saml_identities(gh, org)
         except GhprovError as exc:
             problems.append(
-                Problem(
-                    severity=Severity.WARNING,
-                    code="identities_unavailable",
-                    message=f"Existing members of '{org}' cannot be matched to Entra people: {exc}",
+                warning(
+                    "identities_unavailable",
+                    f"Existing members of '{org}' cannot be matched to Entra people: {exc}",
                     org=org,
                 )
             )
@@ -193,10 +166,9 @@ class GitHubOrgs:
 
         if identities is None:
             problems.append(
-                Problem(
-                    severity=Severity.WARNING,
-                    code="saml_not_configured",
-                    message=f"Org '{org}' has no organization-level SAML identity provider "
+                warning(
+                    "saml_not_configured",
+                    f"Org '{org}' has no organization-level SAML identity provider "
                     "visible to the app. Either SAML is configured on the enterprise (GitHub "
                     "does not let Apps read those identities) or the app lacks the Organization "
                     "'Members' permission. Existing members cannot be matched to Entra people.",
@@ -207,10 +179,9 @@ class GitHubOrgs:
 
         if actual.members and not identities:
             problems.append(
-                Problem(
-                    severity=Severity.WARNING,
-                    code="no_saml_identities",
-                    message=f"No member of '{org}' has a linked SAML identity. Members are "
+                warning(
+                    "no_saml_identities",
+                    f"No member of '{org}' has a linked SAML identity. Members are "
                     "linked when they first sign in through SSO. Existing members cannot be "
                     "matched to Entra people.",
                     org=org,
@@ -265,56 +236,6 @@ class GitHubOrgs:
             if remaining > 0:
                 self._sleep(remaining)
         self._last_write = self._monotonic()
-
-
-def _read_saml_identities(gh: GitHubClient, org: str) -> dict[str, MemberIdentity] | None:
-    """Return login to SAML identity, or None if the org has no SAML provider visible to us.
-
-    Paginates by hand, because githubkit's paginator fails on a null provider and the null
-    case is exactly what we need to report.
-    """
-    identities: dict[str, MemberIdentity] = {}
-    cursor: str | None = None
-    while True:
-        data = gh.graphql.request(_SAML_IDENTITIES_QUERY, {"org": org, "cursor": cursor})
-        organization = data["organization"]
-        if organization is None:
-            raise GitHubNotFoundError(f"GraphQL returned no organization named '{org}'.")
-        provider = organization["samlIdentityProvider"]
-        if provider is None:
-            return None
-
-        connection = provider["externalIdentities"]
-        for node in connection["nodes"] or []:
-            login = (node.get("user") or {}).get("login")
-            saml = node.get("samlIdentity")
-            # An identity with no GitHub user is not linked yet, so it can't be matched.
-            if login and saml:
-                identities[login.lower()] = _to_identity(saml)
-
-        page = connection["pageInfo"]
-        if not page["hasNextPage"]:
-            return identities
-        if page["endCursor"] == cursor:
-            raise GitHubError("GraphQL pagination did not advance; stopping to avoid a loop.")
-        cursor = page["endCursor"]
-
-
-def _to_identity(saml: dict[str, Any]) -> MemberIdentity:
-    emails = frozenset(
-        str(item["value"]).strip().lower() for item in saml.get("emails") or [] if item.get("value")
-    )
-    return MemberIdentity(
-        name_id=_clean(saml.get("nameId")),
-        username=_clean(saml.get("username")),
-        emails=emails,
-    )
-
-
-def _clean(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    return value.strip().lower() or None
 
 
 def _paginate(gh: GitHubClient, request: Callable[..., Any], **params: Any) -> Iterator[Any]:

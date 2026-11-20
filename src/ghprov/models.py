@@ -44,6 +44,20 @@ class Problem(BaseModel):
     group: str | None = None
 
 
+def error(code: str, message: str, *, org: str | None = None, group: str | None = None) -> Problem:
+    return Problem(severity=Severity.ERROR, code=code, message=message, org=org, group=group)
+
+
+def warning(
+    code: str, message: str, *, org: str | None = None, group: str | None = None
+) -> Problem:
+    return Problem(severity=Severity.WARNING, code=code, message=message, org=org, group=group)
+
+
+def info(code: str, message: str, *, org: str | None = None, group: str | None = None) -> Problem:
+    return Problem(severity=Severity.INFO, code=code, message=message, org=org, group=group)
+
+
 class DesiredOrg(BaseModel):
     """Desired state for one organization.
 

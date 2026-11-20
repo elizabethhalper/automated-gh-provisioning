@@ -6,17 +6,10 @@ from ghprov.models import (
     DesiredState,
     Invitation,
     MemberIdentity,
-    Person,
     Role,
 )
 from ghprov.report import match_lines
-
-
-def people(*names: str) -> dict[str, Person]:
-    return {
-        n: Person(id=n, email=f"{n}@corp.com", user_principal_name=f"{n}@corp.onmicrosoft.com")
-        for n in names
-    }
+from tests.factories import people
 
 
 def scenario() -> tuple[DesiredState, ActualState]:

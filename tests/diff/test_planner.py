@@ -1,88 +1,19 @@
 import pytest
 
-from ghprov.diff.actions import AddToTeamAction, InviteAction, Plan, SetRoleAction
+from ghprov.diff.actions import AddToTeamAction, InviteAction, SetRoleAction
 from ghprov.diff.matching import match_people
 from ghprov.diff.planner import PlanOptions, build_plan
 from ghprov.models import (
     ActualOrg,
     ActualState,
-    ActualTeam,
     DesiredOrg,
     DesiredState,
     Invitation,
     MemberIdentity,
-    Person,
     Role,
     Severity,
 )
-
-ORG = "org-a"
-
-
-def person(
-    pid: str, *, email: str | None = "", upn: str | None = None, enabled: bool = True
-) -> Person:
-    """`email=""` means <pid>@corp.com; pass None for a person with no email."""
-    return Person(
-        id=pid,
-        email=f"{pid}@corp.com" if email == "" else email,
-        user_principal_name=upn or f"{pid}@corp.onmicrosoft.com",
-        account_enabled=enabled,
-    )
-
-
-def desired(
-    people: list[Person],
-    roles: dict[str, Role],
-    teams: dict[str, set[str]] | None = None,
-    org: str = ORG,
-) -> DesiredState:
-    return DesiredState(
-        people={p.id: p for p in people},
-        orgs={
-            org: DesiredOrg(
-                roles=roles, teams={slug: frozenset(ids) for slug, ids in (teams or {}).items()}
-            )
-        },
-    )
-
-
-def actual(
-    members: dict[str, Role] | None = None,
-    identities: dict[str, MemberIdentity] | None = None,
-    invitations: list[Invitation] | None = None,
-    teams: dict[str, ActualTeam] | None = None,
-    org: str = ORG,
-) -> ActualState:
-    return ActualState(
-        orgs={
-            org: ActualOrg(
-                members=members or {},
-                member_identities=identities or {},
-                invitations=invitations or [],
-                teams=teams or {},
-            )
-        }
-    )
-
-
-def team(team_id: int, slug: str, members: set[str] | None = None) -> ActualTeam:
-    return ActualTeam(
-        id=team_id, slug=slug, members=None if members is None else frozenset(members)
-    )
-
-
-def ident(name_id: str | None = None, **kwargs: object) -> MemberIdentity:
-    return MemberIdentity(name_id=name_id, **kwargs)
-
-
-def codes(plan: Plan, severity: Severity | None = None) -> list[str]:
-    return [p.code for p in plan.problems if severity is None or p.severity == severity]
-
-
-def problem(plan: Plan, code: str) -> str:
-    return next(p.message for p in plan.problems if p.code == code)
-
+from tests.factories import ORG, actual, codes, desired, ident, message_of, person, team
 
 # ---- invitations ----------------------------------------------------------------------
 
@@ -136,7 +67,7 @@ def test_pending_invitation_means_no_action_and_one_summary_finding() -> None:
 
     assert plan.actions == []
     assert codes(plan) == ["invitations_pending"]
-    assert "2 invited person(s)" in problem(plan, "invitations_pending")
+    assert "2 invited person(s)" in message_of(plan, "invitations_pending")
 
 
 def test_pending_invitation_with_a_different_role_is_reported_not_changed() -> None:
@@ -195,7 +126,7 @@ def test_invites_are_capped_per_org_and_the_rest_deferred_in_a_stable_order() ->
         "amy@corp.com",
         "bob@corp.com",
     ]
-    assert "2 invitation(s) deferred" in problem(plan, "invites_deferred")
+    assert "2 invitation(s) deferred" in message_of(plan, "invites_deferred")
     uncapped = build_plan(state, actual(), PlanOptions(max_invites_per_org=None))
     assert len(uncapped.actions) == 4
 
@@ -294,7 +225,7 @@ def test_org_whose_members_cannot_be_matched_still_plans_invites_with_a_warning(
     )
 
     assert [type(a) for a in plan.actions] == [InviteAction]
-    assert "already a member" in problem(plan, "matching_unavailable")
+    assert "already a member" in message_of(plan, "matching_unavailable")
 
 
 # ---- roles ----------------------------------------------------------------------------
@@ -406,7 +337,7 @@ def test_team_drift_is_reported_and_never_corrected() -> None:
     )
 
     assert plan.actions == []
-    message = problem(plan, "team_drift")
+    message = message_of(plan, "team_drift")
     assert "1 member(s)" in message
     assert "sam-gh" in message  # matched person not in the Entra group
     assert "bot" not in message  # unmatched logins can't be judged
@@ -426,15 +357,15 @@ def test_unexpected_and_unmatched_members_are_reported_never_removed() -> None:
     )
 
     assert plan.actions == []
-    assert "gone-gh (disabled in Entra)" in problem(plan, "unexpected_members")
-    assert "bot" in problem(plan, "unmatched_members")
+    assert "gone-gh (disabled in Entra)" in message_of(plan, "unexpected_members")
+    assert "bot" in message_of(plan, "unmatched_members")
 
 
 def test_long_lists_in_findings_are_summarized() -> None:
     members = {f"user{i}": Role.MEMBER for i in range(8)}
     plan = build_plan(desired([person("jane")], {}), actual(members=members, identities={}))
 
-    assert "and 3 more" in problem(plan, "unmatched_members")
+    assert "and 3 more" in message_of(plan, "unmatched_members")
 
 
 # ---- orgs -----------------------------------------------------------------------------
@@ -475,16 +406,3 @@ def test_each_org_is_planned_independently() -> None:
     plan = build_plan(state, current)
 
     assert [(a.org, a.kind) for a in plan.actions] == [("org-b", "invite")]
-
-
-def test_describe_reads_naturally() -> None:
-    plan = build_plan(
-        desired([person("jane")], {"jane": Role.MEMBER}, {"platform": {"jane"}}),
-        actual(teams={"platform": team(7, "platform", set())}),
-    )
-
-    assert plan.actions[0].describe() == (
-        "invite jane@corp.com as member, teams: platform (not a member of the org)"
-    )
-    assert plan.counts() == {"invite": 1}
-    assert not plan.is_empty

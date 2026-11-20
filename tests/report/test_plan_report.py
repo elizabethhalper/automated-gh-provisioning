@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 from ghprov.apply.audit import AuditLog
 from ghprov.apply.engine import ApplyResult
@@ -23,28 +23,16 @@ from ghprov.report import (
     status_lines,
     summary_markdown,
 )
-
-NOW = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+from tests import factories
+from tests.factories import NOW, problem
 
 
 def invite(email: str, org: str = "org-a") -> InviteAction:
-    return InviteAction(
-        org=org,
-        person_id=email.split("@")[0],
-        email=email,
-        role=Role.MEMBER,
-        team_slugs=("platform",),
-        team_ids=(7,),
-        reason="not a member of the org",
-    )
+    return factories.invite(org, email, team_slugs=("platform",), team_ids=(7,))
 
 
 def snapshot(plan: Plan, problems: list[Problem] | None = None) -> Snapshot:
     return Snapshot(DesiredState(problems=problems or []), ActualState(), plan)
-
-
-def problem(severity: Severity, code: str, org: str | None = None) -> Problem:
-    return Problem(severity=severity, code=code, message=f"{code} message", org=org)
 
 
 def test_plan_lines_and_summary() -> None:

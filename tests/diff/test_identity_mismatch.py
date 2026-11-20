@@ -12,7 +12,7 @@ from ghprov.models import (
     Role,
     Severity,
 )
-from test_diff import actual, codes, desired, ident, person, problem
+from tests.factories import actual, codes, desired, ident, message_of, person
 
 EMPLOYEE_IDS = {"jane-gh": ident("E1001"), "sam-gh": ident("E1002")}
 MEMBERS = {"jane-gh": Role.MEMBER, "sam-gh": Role.MEMBER, "bot": Role.MEMBER}
@@ -29,7 +29,7 @@ def test_opaque_identifiers_hold_invites_and_explain_why() -> None:
     plan = build_plan(entra_people(), actual(members=MEMBERS, identities=EMPLOYEE_IDS))
 
     assert plan.actions == []
-    message = problem(plan, "saml_identifiers_do_not_match")
+    message = message_of(plan, "saml_identifiers_do_not_match")
     assert "2 member(s) of 'org-a' have a linked SAML identity, but none matches" in message
     assert "`e1001`, `e1002` (shown lowercased)" in message  # what GitHub holds
     assert "`amy@corp.com`" in message  # what Entra has
@@ -74,7 +74,7 @@ def test_a_new_org_where_only_an_owner_has_signed_in_is_not_held() -> None:
     )
 
     assert [type(a) for a in plan.actions] == [InviteAction] * 3
-    message = problem(plan, "saml_identifiers_do_not_match")
+    message = message_of(plan, "saml_identifiers_do_not_match")
     assert "different address" in message
     assert "already a member" in message
     assert "held back" not in message
@@ -129,7 +129,7 @@ def test_the_hold_does_not_hide_pending_invitations_or_missing_emails() -> None:
     assert plan.actions == []
     assert "invitations_pending" in codes(plan)  # jane
     assert "cannot_invite_no_email" in codes(plan)  # sam
-    assert "1 invitation(s) for this org are held back" in problem(
+    assert "1 invitation(s) for this org are held back" in message_of(
         plan, "saml_identifiers_do_not_match"
     )  # amy
 
@@ -142,7 +142,7 @@ def test_examples_are_limited_to_three_distinct_values() -> None:
         actual(members={k: Role.MEMBER for k in identities}, identities=identities),
     )
 
-    message = problem(plan, "saml_identifiers_do_not_match")
+    message = message_of(plan, "saml_identifiers_do_not_match")
     assert "`e1001`, `e1002`, `e1003`" in message
     assert "e1004" not in message
 
@@ -153,4 +153,4 @@ def test_username_and_email_attributes_count_as_identifiers_for_the_email_like_c
     plan = build_plan(entra_people(), actual(members={"x": Role.MEMBER}, identities=identities))
 
     assert len([a for a in plan.actions if isinstance(a, InviteAction)]) == 3  # not held
-    assert "different address" in problem(plan, "saml_identifiers_do_not_match")
+    assert "different address" in message_of(plan, "saml_identifiers_do_not_match")

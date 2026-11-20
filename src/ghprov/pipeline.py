@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from ghprov.diff.actions import Plan
 from ghprov.diff.planner import PlanOptions, build_plan
 from ghprov.github.base import OrgReader
-from ghprov.identity import IdentitySource
+from ghprov.identity.base import IdentitySource
 from ghprov.models import ActualState, DesiredState, Problem
 
 

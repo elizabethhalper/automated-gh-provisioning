@@ -1,9 +1,7 @@
-from pathlib import Path
-
 import pytest
 from typer.testing import CliRunner
 
-from ghprov import cli
+from ghprov.cli import app, context
 from ghprov.github.app import GitHubAppClients
 from ghprov.github.client import GitHubOrgs
 from ghprov.identity.entra import EntraEmptyError
@@ -12,6 +10,7 @@ from ghprov.models import (
     ActualOrg,
     ActualState,
     ActualTeam,
+    DesiredState,
     Invitation,
     MemberIdentity,
     Problem,
@@ -22,27 +21,19 @@ from ghprov.models import (
 runner = CliRunner()
 
 
-@pytest.fixture(autouse=True)
-def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    for name in ("TENANT_ID", "CLIENT_ID", "AUTH_METHOD", "CLIENT_SECRET", "CERTIFICATE_PATH"):
-        monkeypatch.delenv(f"ENTRA_{name}", raising=False)
-    for name in ("ID", "PRIVATE_KEY", "PRIVATE_KEY_PATH"):
-        monkeypatch.delenv(f"GH_APP_{name}", raising=False)
-    monkeypatch.chdir(tmp_path)  # keep a developer's real .env out of the test
-
-
 def test_missing_settings_are_listed_with_reasons() -> None:
-    result = runner.invoke(cli.app, ["entra", "check", "--org", "org-a"])
+    result = runner.invoke(app, ["check", "--org", "org-a"])
 
     assert result.exit_code == 2
     assert "ENTRA_TENANT_ID: is required but not set" in result.output
     assert "ENTRA_CLIENT_ID: is required but not set" in result.output
+    assert "GH_APP_ID: is required but not set" in result.output  # GitHub is checked as well
 
 
 def test_invalid_setting_explains_the_problem_without_echoing_the_value() -> None:
     result = runner.invoke(
-        cli.app,
-        ["entra", "check", "--org", "org-a"],
+        app,
+        ["check", "--org", "org-a"],
         env={
             "ENTRA_TENANT_ID": "t",
             "ENTRA_CLIENT_ID": "c",
@@ -71,13 +62,13 @@ def test_empty_result_prints_the_full_explanation(monkeypatch: pytest.MonkeyPatc
                 [problem],
             )
 
-    monkeypatch.setattr(cli, "EntraSource", StubSource)
-    monkeypatch.setattr(cli, "build_credential", lambda settings: object())
-    monkeypatch.setattr(cli, "graph_token_provider", lambda credential: lambda: "tok")
+    monkeypatch.setattr(context, "EntraSource", StubSource)
+    monkeypatch.setattr(context, "build_credential", lambda settings: object())
+    monkeypatch.setattr(context, "graph_token_provider", lambda credential: lambda: "tok")
 
     result = runner.invoke(
-        cli.app,
-        ["entra", "check", "--org", "org-a"],
+        app,
+        ["check", "--org", "org-a"],
         env={"ENTRA_TENANT_ID": "t", "ENTRA_CLIENT_ID": "c"},
     )
 
@@ -93,9 +84,9 @@ def stub_failing_source(monkeypatch: pytest.MonkeyPatch, error: Exception) -> No
         def fetch_desired(self) -> None:
             raise error
 
-    monkeypatch.setattr(cli, "EntraSource", StubSource)
-    monkeypatch.setattr(cli, "build_credential", lambda settings: object())
-    monkeypatch.setattr(cli, "graph_token_provider", lambda credential: lambda: "tok")
+    monkeypatch.setattr(context, "EntraSource", StubSource)
+    monkeypatch.setattr(context, "build_credential", lambda settings: object())
+    monkeypatch.setattr(context, "graph_token_provider", lambda credential: lambda: "tok")
 
 
 ENV = {"ENTRA_TENANT_ID": "t", "ENTRA_CLIENT_ID": "c"}
@@ -106,7 +97,7 @@ def test_any_ghprov_error_is_reported_once_with_its_context(
 ) -> None:
     stub_failing_source(monkeypatch, GraphError("boom", status=500).add_context("reading group g"))
 
-    result = runner.invoke(cli.app, ["entra", "check", "--org", "org-a"], env=ENV)
+    result = runner.invoke(app, ["check", "--org", "org-a"], env=ENV)
 
     assert result.exit_code == 2
     assert "Error: reading group g: boom" in result.output
@@ -116,22 +107,16 @@ def test_any_ghprov_error_is_reported_once_with_its_context(
 def test_unexpected_exceptions_are_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
     stub_failing_source(monkeypatch, RuntimeError("a real bug"))
 
-    result = runner.invoke(cli.app, ["entra", "check", "--org", "org-a"], env=ENV)
+    result = runner.invoke(app, ["check", "--org", "org-a"], env=ENV)
 
     assert isinstance(result.exception, RuntimeError)
     assert result.exit_code != 2
 
 
-def test_github_check_requires_app_settings_with_the_right_prefix() -> None:
-    result = runner.invoke(cli.app, ["github", "check", "--org", "org-a"])
-
-    assert result.exit_code == 2
-    assert "GH_APP_ID: is required but not set" in result.output
+GITHUB_ENV = {"GH_APP_ID": "1", "GH_APP_PRIVATE_KEY": "unused"}
 
 
-def test_github_check_prints_a_summary_and_exits_1_on_org_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def stub_github(monkeypatch: pytest.MonkeyPatch) -> None:
     state = ActualState(
         orgs={
             "org-a": ActualOrg(
@@ -161,11 +146,18 @@ def test_github_check_prints_a_summary_and_exits_1_on_org_errors(
     monkeypatch.setattr(GitHubAppClients, "from_settings", lambda settings: object())
     monkeypatch.setattr(GitHubOrgs, "from_app", lambda clients, **kwargs: StubOrgs())
 
-    result = runner.invoke(
-        cli.app,
-        ["github", "check", "--org", "org-a"],
-        env={"GH_APP_ID": "1", "GH_APP_PRIVATE_KEY": "unused"},
-    )
+
+def test_check_prints_the_github_summary_and_exits_1_on_org_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class StubSource:
+        def fetch_desired(self) -> DesiredState:
+            return DesiredState()
+
+    stub_github(monkeypatch)
+    monkeypatch.setattr(context, "identity_source", lambda orgs: StubSource())
+
+    result = runner.invoke(app, ["check", "--org", "org-a"], env=GITHUB_ENV)
 
     assert result.exit_code == 1
     assert (
@@ -173,3 +165,15 @@ def test_github_check_prints_a_summary_and_exits_1_on_org_errors(
         "SAML identities for 1/2 members"
     ) in result.output
     assert "[error] org-b: app_not_installed" in result.output
+
+
+def test_a_failing_entra_check_does_not_hide_the_github_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_github(monkeypatch)
+
+    result = runner.invoke(app, ["check", "--org", "org-a"], env=GITHUB_ENV)  # no Entra settings
+
+    assert result.exit_code == 2
+    assert "ENTRA_TENANT_ID: is required but not set" in result.output
+    assert "org-a: 2 members (1 admins)" in result.output

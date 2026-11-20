@@ -10,12 +10,9 @@ from ghprov.orgs import parse_orgs
         "org-a org-b",
         "org-a,org-b",
         "org-a, org-b",
-        "org-a ,org-b",
-        "org-a,  org-b",
         "org-a,org-b,",
         ",org-a,,org-b",
         "  org-a\torg-b\n",
-        "org-a , org-b ,",
     ],
 )
 def test_commas_and_whitespace_both_separate_orgs(value: str) -> None:

@@ -1,6 +1,5 @@
 import json
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -14,7 +13,7 @@ from ghprov.apply.engine import (
     ensure_expected_plan,
     ensure_within_cap,
 )
-from ghprov.diff.actions import AddToTeamAction, InviteAction, Plan, SetRoleAction
+from ghprov.diff.actions import Plan
 from ghprov.errors import GhprovError
 from ghprov.github.errors import (
     GitHubAuthError,
@@ -23,34 +22,7 @@ from ghprov.github.errors import (
     WriteDisabledError,
 )
 from ghprov.models import Invitation, Problem, Role, Severity
-
-NOW = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
-
-
-def invite(org: str, email: str, *, team_ids: tuple[int, ...] = ()) -> InviteAction:
-    return InviteAction(
-        org=org,
-        person_id=email.split("@")[0],
-        email=email,
-        role=Role.MEMBER,
-        team_ids=team_ids,
-        reason="not a member of the org",
-    )
-
-
-def add_to_team(org: str, login: str, slug: str = "platform") -> AddToTeamAction:
-    return AddToTeamAction(org=org, person_id=login, login=login, team_slug=slug, reason="r")
-
-
-def set_role(org: str, login: str) -> SetRoleAction:
-    return SetRoleAction(
-        org=org,
-        person_id=login,
-        login=login,
-        role=Role.ADMIN,
-        current_role=Role.MEMBER,
-        reason="r",
-    )
+from tests.factories import NOW, add_to_team, invite, set_role
 
 
 class FakeWriter:
@@ -107,7 +79,6 @@ def test_every_action_type_is_executed_in_plan_order_and_recorded() -> None:
     assert result.counts() == {"ok": 3}
     assert [e.target for e in result.entries] == ["jane@corp.com", "sam-gh", "kim-gh -> platform"]
     assert result.entries[0].detail == "invitation 2"
-    assert not result.has_failures
     assert result.problems() == []
 
 
@@ -124,7 +95,6 @@ def test_already_a_member_is_a_skip_not_a_failure() -> None:
 
     assert result.counts() == {"skipped": 1, "ok": 1}
     assert result.entries[0].detail == "already a member"
-    assert not result.has_failures  # and the next action in the same org still ran
     assert len(writer.calls) == 2
 
 

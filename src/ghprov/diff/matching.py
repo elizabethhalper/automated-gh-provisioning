@@ -10,6 +10,7 @@ from typing import Literal
 from ghprov.models import MemberIdentity, Person
 
 MatchAttribute = Literal["email", "upn"]
+DEFAULT_MATCH_ON: tuple[MatchAttribute, ...] = ("email", "upn")
 
 
 @dataclass(frozen=True)
@@ -22,14 +23,46 @@ class Matching:
     ambiguous_logins: frozenset[str]
 
 
-def person_keys(person: Person, match_on: Iterable[MatchAttribute]) -> frozenset[str]:
-    keys: set[str] = set()
+def labeled_keys(person: Person, match_on: Iterable[MatchAttribute]) -> tuple[tuple[str, str], ...]:
+    """The lowercase values we try to match for a person, with a label for display."""
     attributes = set(match_on)
+    found: list[tuple[str, str]] = []
     if "email" in attributes and person.email:
-        keys.add(person.email.lower())
+        found.append(("email", person.email.lower()))
     if "upn" in attributes and person.user_principal_name:
-        keys.add(person.user_principal_name.lower())
-    return frozenset(keys)
+        found.append(("UPN", person.user_principal_name.lower()))
+    return tuple(found)
+
+
+def person_keys(person: Person, match_on: Iterable[MatchAttribute]) -> frozenset[str]:
+    return frozenset(value for _, value in labeled_keys(person, match_on))
+
+
+def person_sort_key(person: Person) -> tuple[str, str]:
+    """A stable order for people, so plans and reports come out the same every time."""
+    return (person.email or person.user_principal_name, person.id)
+
+
+IdentityMismatch = Literal["opaque", "email_like"]
+
+
+def identity_mismatch(
+    identities: Mapping[str, MemberIdentity], matching: Matching, anyone_wanted: bool
+) -> IdentityMismatch | None:
+    """Whether linked SAML identities exist but none matches any Entra person.
+
+    "opaque" means no identifier looks like an email address, so Oracle is almost certainly
+    sending something else (an employee ID, say) and matching can never work. "email_like"
+    means they look like emails but match nobody, which is also what a brand-new org looks
+    like when only an owner who isn't in the Entra groups has signed in. Only "opaque" is
+    treated as broken, so a new org can still get its first invitations.
+    """
+    if not identities or not anyone_wanted:
+        return None
+    if matching.login_by_person or matching.ambiguous:
+        return None  # at least one match, so matching works
+    identifiers = {i for identity in identities.values() for i in identity.identifiers()}
+    return "email_like" if any("@" in i for i in identifiers) else "opaque"
 
 
 def match_people(

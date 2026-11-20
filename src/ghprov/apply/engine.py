@@ -10,7 +10,7 @@ from ghprov.diff.actions import Action, AddToTeamAction, InviteAction, Plan, Set
 from ghprov.errors import GhprovError
 from ghprov.github.base import OrgWriter
 from ghprov.github.errors import GitHubValidationError, WriteDisabledError
-from ghprov.models import Problem, Severity
+from ghprov.models import Problem, error
 
 DEFAULT_MAX_ACTIONS = 100
 
@@ -51,10 +51,6 @@ class ApplyResult:
     def counts(self) -> dict[str, int]:
         return dict(Counter(entry.result for entry in self.entries))
 
-    @property
-    def has_failures(self) -> bool:
-        return any(entry.result == "failed" for entry in self.entries)
-
     def problems(self) -> list[Problem]:
         """One error per failed action, so failures flow through the normal reporting."""
         problems: list[Problem] = []
@@ -67,10 +63,9 @@ class ApplyResult:
                     f" {skipped} later action(s) in this org were not attempted." if skipped else ""
                 )
                 problems.append(
-                    Problem(
-                        severity=Severity.ERROR,
-                        code="action_failed",
-                        message=f"{entry.kind} {entry.target} failed: {entry.detail}.{tail}",
+                    error(
+                        "action_failed",
+                        f"{entry.kind} {entry.target} failed: {entry.detail}.{tail}",
                         org=entry.org,
                     )
                 )
