@@ -2,7 +2,7 @@
 
 Automated management of GitHub organization membership, driven by Microsoft Entra ID groups and implemented with GitHub's REST APIs. It does not use SCIM.
 
-> **Status:** Planning. No code exists yet. This document records the reasoning, decisions and assumptions made before building, so they can be challenged or revised as the project evolves.
+> **Status:** The Entra adapter, GitHub client and diff are built and tested against mocked Entra and GitHub responses. The apply engine, the `plan` and `apply` commands and the Actions workflow are not built yet. **Nothing has run against a real tenant or GitHub org.** The assumptions and open questions below say what still needs verifying.
 
 ## Table of contents
 
@@ -19,6 +19,7 @@ Automated management of GitHub organization membership, driven by Microsoft Entr
 - [Assumptions](#assumptions)
 - [Open questions and items to verify](#open-questions-and-items-to-verify)
 - [Alternatives considered](#alternatives-considered)
+- [Development](#development)
 - [Roadmap](#roadmap)
 
 ## Problem statement
@@ -105,6 +106,10 @@ GitHub accounts are personal, users sign in through Oracle, and group data comes
 | 16 | **Writes are refused unless explicitly enabled** (`allow_writes=True`), and paced. | Writes send real emails and change access. |
 | 17 | **One failing org doesn't stop the others.** It is skipped and reported as an error. | Orgs are independent. Entra desired state, by contrast, aborts the run, because a partial read there is dangerous. |
 | 18 | **Missing teams are reported, never created.** | Creating teams is a separate capability we haven't chosen to automate. |
+| 19 | **Promotions to org owner are reported, not planned** (opt in with `PlanOptions.plan_promotions`). | Promoting is a privilege escalation, and member matching isn't proven on real orgs yet. |
+| 20 | **At most 50 invitations planned per org per run**; the rest are deferred. | Matches GitHub's lower per-org daily cap, and limits the damage if an Entra group is accidentally too broad. |
+| 21 | **When an org's existing members can't be matched, still plan the invites** and warn. | New people still get provisioned. Apply will treat GitHub's "already a member" response as a skip. |
+| 22 | **Matching is exact equality only**, between the Entra email or UPN and any identifier on the SAML identity. Ambiguous matches are left alone. | A wrong match could grant access to the wrong person, so the diff never guesses. |
 
 ## Architecture
 
@@ -251,7 +256,7 @@ For each user, the tool checks two things and reports them as separate plan acti
 - **Per-org opt-in**, with a report-only mode for each org.
 - **Idempotent actions.** Running twice yields no changes the second time.
 - **Structured audit log** (JSON) of every planned and applied action.
-- **Rate limiting.** Serialize writes, back off on secondary rate limits, and respect GitHub's cap on invitations per day.
+- **Rate limiting.** Serialize writes, back off on secondary rate limits, and respect GitHub's cap on invitations per day. The plan already caps invitations at 50 per org per run.
 - **Approval gate** in Actions for removals and large plans.
 - **Fail closed.** If Entra returns an error or a suspiciously small result, do nothing.
 
@@ -370,7 +375,7 @@ The adapter ([src/ghprov/identity/entra.py](src/ghprov/identity/entra.py)) is re
 
 ## Roadmap
 
-Suggested build order. Done so far: step 1, step 4 (Entra adapter), step 5 (GitHub client: reads, writes behind a read-only guard, `ghprov github check`), the shared models from step 2, and `ghprov entra check` from step 7. Next is the diff (step 3), which starts provision-only.
+Suggested build order. Done so far: step 1, step 3 (the diff, provision-only, with property tests), step 4 (Entra adapter), step 5 (GitHub client: reads, writes behind a read-only guard, `ghprov github check`), the shared models from step 2, and `ghprov entra check` from step 7. Next is the apply engine (step 6) and the `plan` and `apply` commands.
 
 1. Project scaffold (`uv`, `pyproject.toml`, `ruff`, `pytest`).
 2. Pydantic models and config schema (orgs, group naming convention, protected users, thresholds).

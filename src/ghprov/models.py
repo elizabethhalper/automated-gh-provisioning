@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class Role(StrEnum):
@@ -94,7 +94,7 @@ class ActualTeam(BaseModel):
 
 
 class MemberIdentity(BaseModel):
-    """A member's SAML identity as GitHub stores it (all values lowercase).
+    """A member's SAML identity as GitHub stores it. Values are normalized to lowercase.
 
     Which attribute equals the Entra user's email or UPN depends on how the IdP sends it, so the
     diff matches against `identifiers()` rather than one chosen field.
@@ -105,6 +105,16 @@ class MemberIdentity(BaseModel):
     name_id: str | None = None
     username: str | None = None
     emails: frozenset[str] = frozenset()
+
+    @field_validator("name_id", "username")
+    @classmethod
+    def _normalize(cls, value: str | None) -> str | None:
+        return (value.strip().lower() or None) if value else None
+
+    @field_validator("emails")
+    @classmethod
+    def _normalize_emails(cls, value: frozenset[str]) -> frozenset[str]:
+        return frozenset(email.strip().lower() for email in value if email.strip())
 
     def identifiers(self) -> frozenset[str]:
         found = {self.name_id, self.username, *self.emails}
