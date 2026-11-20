@@ -29,6 +29,7 @@ from ghprov.identity.auth import EntraSettings, build_credential, graph_token_pr
 from ghprov.identity.entra import EntraSource
 from ghprov.identity.graph import GraphClient
 from ghprov.models import Problem, Severity
+from ghprov.orgs import parse_orgs
 from ghprov.pipeline import Snapshot, build_snapshot
 from ghprov.report import (
     action_line,
@@ -66,12 +67,20 @@ github_app = typer.Typer(no_args_is_help=True, help="Inspect GitHub organization
 app.add_typer(entra_app, name="entra")
 app.add_typer(github_app, name="github")
 
+
+def _parse_org_option(values: list[str]) -> list[str]:
+    """Typer callback: runs before the command, so a bad org list stops everything early."""
+    return parse_orgs(values)
+
+
 OrgOption = Annotated[
     list[str],
     typer.Option(
         "--org",
         envvar="GHPROV_ORGS",
-        help="GitHub org to manage. Repeat, or set GHPROV_ORGS (space separated).",
+        callback=_parse_org_option,
+        help="GitHub org to manage. Repeat it, or set GHPROV_ORGS to a list separated by "
+        "spaces or commas.",
     ),
 ]
 MaxInvitesOption = Annotated[

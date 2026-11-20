@@ -412,3 +412,95 @@ def test_match_names_orgs_it_could_not_compare_and_exits_1_on_read_errors(
     assert "org-only-entra" in result.output
     assert "[error] org-x: read_failed: org-x broke" in result.output
     assert "org-a: 2 GitHub member(s)" in result.output  # the healthy org is still explained
+
+
+# ---- the org list ---------------------------------------------------------------------
+
+
+class OrgRecorder:
+    """Captures the orgs each stage was asked to read, and counts how often it was called."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.entra: list[list[str]] = []
+        self.github: list[list[str]] = []
+        recorder = self
+
+        class Identity:
+            def fetch_desired(self) -> DesiredState:
+                return DesiredState()
+
+        class GitHub:
+            def fetch_actual(
+                self, orgs: Iterable[str], managed_teams: Mapping[str, Iterable[str]] | None = None
+            ) -> ActualState:
+                recorder.github.append(list(orgs))
+                return ActualState()
+
+        def identity(orgs: Sequence[str]) -> Identity:
+            self.entra.append(list(orgs))
+            return Identity()
+
+        monkeypatch.setattr(cli, "_identity_source", identity)
+        monkeypatch.setattr(cli, "_github_orgs", lambda *, allow_writes: GitHub())
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["org-a org-b", "org-a,org-b", "org-a, org-b", "org-a,org-b,", "ORG-A, Org-B , org-a"],
+)
+def test_the_org_variable_accepts_spaces_and_commas(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    seen = OrgRecorder(monkeypatch)
+
+    result = runner.invoke(cli.app, ["plan"], env={"GHPROV_ORGS": value})
+
+    assert result.exit_code == 0
+    assert seen.entra == [["org-a", "org-b"]]
+    assert seen.github == [["org-a", "org-b"]]
+
+
+def test_repeated_flags_may_themselves_contain_commas(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = OrgRecorder(monkeypatch)
+
+    result = runner.invoke(cli.app, ["plan", "--org", "org-a,org-b", "--org", "org-c"])
+
+    assert result.exit_code == 0
+    assert seen.entra == [["org-a", "org-b", "org-c"]]
+
+
+@pytest.mark.parametrize("command", ["plan", "apply", "status", "match"])
+def test_a_bad_org_list_stops_every_command_before_anything_is_read(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    seen = OrgRecorder(monkeypatch)
+
+    result = runner.invoke(
+        cli.app, [command], env={"GHPROV_ORGS": "org-a;org-b https://github.com/org-c"}
+    )
+
+    assert result.exit_code == 2
+    assert "Error: Invalid org name(s): 'org-a;org-b', 'https://github.com/org-c'" in result.output
+    assert "separate several orgs with spaces or commas" in result.output
+    assert seen.entra == []
+    assert seen.github == []
+
+
+def test_a_blank_org_list_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = OrgRecorder(monkeypatch)
+
+    result = runner.invoke(cli.app, ["plan"], env={"GHPROV_ORGS": " , "})
+
+    assert result.exit_code == 2
+    assert "No orgs configured" in result.output
+    assert seen.entra == []
+
+
+def test_a_bad_org_never_reaches_a_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    world = World(monkeypatch)
+
+    result = runner.invoke(cli.app, ["apply", "--yes"], env={"GHPROV_ORGS": "org-a,org_b"})
+
+    assert result.exit_code == 2
+    assert world.writes == []
+    assert world.write_clients == []

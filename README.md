@@ -117,6 +117,8 @@ GitHub accounts are personal, users sign in through Oracle, and group data comes
 | 26 | **The first failure in an org stops that org's remaining actions**, and other orgs carry on. | A rate limit or the invitation cap would just repeat. Orgs are independent. |
 | 27 | **If linked SAML identities exist but none matches any Entra person, warn and hold that org's invitations** (only when the identifiers aren't email-like). | Matching is exact by design, so when Oracle sends something else the tool stops and explains instead of inviting existing members. |
 
+| 28 | **The org list accepts spaces or commas, and every name is validated** before anything is read (names are 1 to 39 letters, digits or hyphens, with no leading or trailing hyphen). Bad names are rejected and the run stops. | A comma was silently read as part of an org name, so one org was dropped without a clear error. See [src/ghprov/orgs.py](src/ghprov/orgs.py). |
+
 The apply engine, CLI and workflow have their own decision log in [src/ghprov/apply/README.md](src/ghprov/apply/README.md).
 
 ## Architecture
@@ -366,7 +368,7 @@ The workflow is a **template**: [src/workflowtemplates/provision.yml](src/workfl
 To use it:
 
 1. **Create two environments** in the repo's settings: `provisioning-plan` (no reviewers) and `provisioning-apply` (add **required reviewers**; they are the approval gate).
-2. **Set repository variables:** `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `GH_APP_ID` and `GHPROV_ORGS` (the orgs to manage, space separated).
+2. **Set repository variables:** `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `GH_APP_ID` and `GHPROV_ORGS` (the orgs to manage, separated by spaces or commas, for example `org-a org-b` or `org-a, org-b`).
 3. **Set the secret `GH_APP_PRIVATE_KEY`** (the App's PEM) on both environments. Scoping it to environments, not the whole repo, keeps it away from other workflows.
 4. **Ask the identity team for two federated credentials** on the Entra app registration, one per job, because each job's OIDC token has a different subject:
    - `repo:<owner>/<repo>:environment:provisioning-plan`

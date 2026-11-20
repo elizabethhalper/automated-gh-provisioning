@@ -37,7 +37,7 @@ When an action fails, the rest of **that org's** actions are marked `not_attempt
 | `ghprov apply` | Yes, after the checks above | `--yes`, `--expect-plan-hash`, `--max-actions`, `--audit-log FILE`, plus the same output options |
 | `ghprov status` | Never | Pending and failed invitations per org with their age |
 
-Shared options (flag or environment variable): `--org` / `GHPROV_ORGS`, `--max-invites-per-org` / `GHPROV_MAX_INVITES_PER_ORG` (default 50), `--plan-promotions` / `GHPROV_PLAN_PROMOTIONS` (default off), and for apply `--max-actions` / `GHPROV_MAX_ACTIONS` (default 100). A value of `0` for either cap means no cap.
+Shared options (flag or environment variable): `--org` / `GHPROV_ORGS` (org names separated by spaces or commas, validated before anything is read), `--max-invites-per-org` / `GHPROV_MAX_INVITES_PER_ORG` (default 50), `--plan-promotions` / `GHPROV_PLAN_PROMOTIONS` (default off), and for apply `--max-actions` / `GHPROV_MAX_ACTIONS` (default 100). A value of `0` for either cap means no cap.
 
 **Exit codes:** `0` success. `1` the run finished but an org couldn't be read or an action failed. `2` the run was refused or failed outright (bad config, a changed plan, a plan over the limit).
 
@@ -82,6 +82,7 @@ One JSON object per line, appended as each action happens, so a crash mid-run st
 | 23 | **Orgs come from the `GHPROV_ORGS` repository variable,** not a config file. | No file to edit, consistent with "Entra is the interface". | Assistant |
 | 24 | **Notifications are deferred.** Only the Actions job summary for now. | The channel isn't chosen yet (README open question 8). | Assistant |
 | 25 | **Tests use fakes, and mutation checks confirmed the safety checks are guarded.** Breaking the hash check, the size limit, the confirmation, or read-only reads makes a test fail. | A safety test that can't fail proves nothing. | Assistant |
+| 26 | **The org list accepts commas as well as spaces, and rejects invalid names** (letters, digits and hyphens, 1 to 39 characters, no leading or trailing hyphen). The check runs before any config, network call or write. | A comma was silently read as part of an org name, which dropped orgs behind a misleading error. A comma can never be in an org name, so splitting on it is unambiguous. Anything else stray is rejected, because guessing would manage fewer orgs than intended. | Owner (raised it), Assistant (split and validate, not reject commas) |
 
 ## Known limitations
 
