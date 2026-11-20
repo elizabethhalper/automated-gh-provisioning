@@ -4,9 +4,20 @@ import pytest
 from typer.testing import CliRunner
 
 from ghprov import cli
+from ghprov.github.app import GitHubAppClients
+from ghprov.github.client import GitHubOrgs
 from ghprov.identity.entra import EntraEmptyError
 from ghprov.identity.graph import GraphError
-from ghprov.models import Problem, Severity
+from ghprov.models import (
+    ActualOrg,
+    ActualState,
+    ActualTeam,
+    Invitation,
+    MemberIdentity,
+    Problem,
+    Role,
+    Severity,
+)
 
 runner = CliRunner()
 
@@ -15,6 +26,8 @@ runner = CliRunner()
 def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for name in ("TENANT_ID", "CLIENT_ID", "AUTH_METHOD", "CLIENT_SECRET", "CERTIFICATE_PATH"):
         monkeypatch.delenv(f"ENTRA_{name}", raising=False)
+    for name in ("ID", "PRIVATE_KEY", "PRIVATE_KEY_PATH"):
+        monkeypatch.delenv(f"GH_APP_{name}", raising=False)
     monkeypatch.chdir(tmp_path)  # keep a developer's real .env out of the test
 
 
@@ -107,3 +120,56 @@ def test_unexpected_exceptions_are_not_swallowed(monkeypatch: pytest.MonkeyPatch
 
     assert isinstance(result.exception, RuntimeError)
     assert result.exit_code != 2
+
+
+def test_github_check_requires_app_settings_with_the_right_prefix() -> None:
+    result = runner.invoke(cli.app, ["github", "check", "--org", "org-a"])
+
+    assert result.exit_code == 2
+    assert "GH_APP_ID: is required but not set" in result.output
+
+
+def test_github_check_prints_a_summary_and_exits_1_on_org_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = ActualState(
+        orgs={
+            "org-a": ActualOrg(
+                members={"jane": Role.MEMBER, "sam": Role.ADMIN},
+                member_identities={"jane": MemberIdentity(name_id="jane@corp.com")},
+                invitations=[
+                    Invitation(id=1, email="a@corp.com"),
+                    Invitation(id=2, email="b@corp.com", failed=True),
+                ],
+                teams={"platform": ActualTeam(id=7, slug="platform")},
+            )
+        },
+        problems=[
+            Problem(
+                severity=Severity.ERROR,
+                code="app_not_installed",
+                message="Org 'org-b' was not read",
+                org="org-b",
+            )
+        ],
+    )
+
+    class StubOrgs:
+        def fetch_actual(self, orgs: object) -> ActualState:
+            return state
+
+    monkeypatch.setattr(GitHubAppClients, "from_settings", lambda settings: object())
+    monkeypatch.setattr(GitHubOrgs, "from_app", lambda clients: StubOrgs())
+
+    result = runner.invoke(
+        cli.app,
+        ["github", "check", "--org", "org-a"],
+        env={"GH_APP_ID": "1", "GH_APP_PRIVATE_KEY": "unused"},
+    )
+
+    assert result.exit_code == 1
+    assert (
+        "org-a: 2 members (1 admins), 1 pending and 1 failed invitations, 1 teams, "
+        "SAML identities for 1/2 members"
+    ) in result.output
+    assert "[error] app_not_installed" in result.output

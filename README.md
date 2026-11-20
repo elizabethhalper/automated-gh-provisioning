@@ -99,6 +99,12 @@ GitHub accounts are personal, users sign in through Oracle, and group data comes
 | 10 | **Runtime: GitHub Actions in a central repository.** Scheduled runs plus manual `workflow_dispatch`. | No infrastructure to host, and it has built-in approval environments. |
 | 11 | **Polling on a schedule** (hourly is the starting point). | Simple. Graph change notifications would need an always-on endpoint, and we can add that later if needed. |
 | 12 | **Orgs and group naming are convention-based**, using a `gh-<org>-…` prefix. | Adding an org or team does not require editing the tool. Each org can still opt in explicitly. |
+| 13 | **GitHub client: githubkit behind our own interface** (`OrgReader`, `OrgWriter`). | Avoids owning app JWT signing, token refresh and rate-limit handling. The rest of the code never sees githubkit types. |
+| 14 | **Provision-only first.** Invites, roles and team adds. No removals until member matching is verified. | Removals depend on matching every GitHub member to an Entra person, which isn't proven yet. |
+| 15 | **Match members through org-level SAML identities** (`organization.samlIdentityProvider.externalIdentities`), read with the GitHub App. **Assumes SAML SSO is configured per organization.** | GitHub documents this field as readable by an App with Members read or write. It links a login to the identity the IdP sent, for everyone who has signed in through SSO. |
+| 16 | **Writes are refused unless explicitly enabled** (`allow_writes=True`), and paced. | Writes send real emails and change access. |
+| 17 | **One failing org doesn't stop the others.** It is skipped and reported as an error. | Orgs are independent. Entra desired state, by contrast, aborts the run, because a partial read there is dangerous. |
+| 18 | **Missing teams are reported, never created.** | Creating teams is a separate capability we haven't chosen to automate. |
 
 ## Architecture
 
@@ -150,20 +156,25 @@ fetch_desired()          fetch_actual()
 
 ## Identity mapping
 
-Because accounts are personal, the mapping from an Entra user to a GitHub login must be established and verified:
+Because accounts are personal, the mapping from an Entra user to a GitHub login must be established:
 
 1. **Invite by email.** The tool invites the user's Entra `mail` address. The invitee can accept with *any* GitHub account, so acceptance alone does not prove identity.
-2. **Verify through SAML linkage.** After the user accepts and authenticates through Oracle SSO, the tool reads the linked SAML identity (`NameID`) through GraphQL and compares it with the Entra user. It alerts on mismatches and on invitations that are never accepted.
-3. **Keep a mapping** of Entra user to GitHub login, updated from the SAML linkage. Removals and team membership need a username, so they depend on it.
+2. **Match members through their SAML identity.** After the user accepts and signs in through Oracle SSO, GitHub links their login to the identity the IdP sent. The tool reads that link with GraphQL (`organization.samlIdentityProvider.externalIdentities`: `NameID`, username, emails) and matches it against the Entra user's email or UPN. This works with the GitHub App, because GitHub documents the field as visible to an App whose installation token has Members read or write.
+3. **This assumes SAML SSO is configured on each organization, not on the enterprise.** With enterprise-level SAML the identities live on the enterprise, and GitHub documents them as visible only to enterprise owners and an owner's classic PAT with `read:enterprise`. An App can't read them. If that is your setup, the client does not fail. It returns the org with a `saml_not_configured` warning, existing members can't be matched, and invitations still work. See [Open questions](#open-questions-and-items-to-verify) for how to check and the fallbacks.
+4. **Unmatched members are never removed.** A member with no linked SAML identity is reported as unmatched and left alone.
 
-The attribute that matches the GitHub-stored `NameID` (Entra `mail`, UPN or something else) has to be confirmed. See [Open questions](#open-questions-and-items-to-verify).
+The model keeps every identifier GitHub has (`NameID`, username, emails) instead of picking one, because which of them equals the Entra email or UPN depends on how Oracle sends it. That is still to be confirmed.
+
+### Rollout: provision-only first
+
+Removals and "wrong org" checks depend on reliably matching every GitHub member to an Entra person, and that isn't proven yet. So the first version only **adds**: invitations, roles and team membership. Removal comes after matching is verified on real orgs.
 
 ### Lifecycle
 
 Provisioning is asynchronous. The tool tracks a state per user per org:
 
 ```
-desired → invited → accepted → SAML-linked → in teams
+desired → invited → accepted → matched to an Entra person → in teams
 ```
 
 - Invitations are created with `team_ids`, so teams are assigned when the user accepts. This sidesteps the rule that team membership needs org membership first.
@@ -262,7 +273,8 @@ These came from the planning conversation and haven't been independently verifie
 - Oracle must stay as the sign-in provider (organizational policy), and EMU is out on cost.
 - The identity team will grant the Entra app registration with the permissions listed above.
 - Users either have, or will create, a personal GitHub account and accept an emailed invitation.
-- Entra `mail` (or another attribute) can be matched to the SAML `NameID` stored in GitHub.
+- **SAML SSO is configured on each organization, not on the enterprise.** This is an assumption, and the identity matching depends on it. See open question 11.
+- Entra `mail` (or another attribute) can be matched to the SAML `NameID` (or username or email) stored in GitHub.
 - A GitHub App can be installed in every org with the required permissions: Organization members (read/write), and Administration read/write if org roles need it.
 - GitHub's built-in team sync (IdP groups to teams) likely isn't available, since it supports only Entra ID and Okta as the SAML IdP, and ours is Oracle.
 
@@ -278,7 +290,14 @@ These came from the planning conversation and haven't been independently verifie
 8. **Notification channel** for run summaries (Slack, Teams or email).
 9. **Circuit breaker thresholds** for removals.
 10. **GitHub App visibility.** A private app can only be installed on the account that owns it. To use one app across ~20 orgs, it must be public ("Any account", which only changes who can install it and does not list it in the Marketplace). Otherwise we need one app per org. Decide which, and confirm org owners can approve the install in every org.
-11. **SAML identity linkage access.** The `externalIdentities` GraphQL lookup used for [identity verification](#identity-mapping) may not be readable with a GitHub App installation token. Verify this early. If it isn't, we need a fallback for that read only, such as a token from an org owner's account, and we need to decide how to store and scope it.
+11. **Which SAML level is configured (assumed: organization).** Ask an org owner to open the org's Settings, then Authentication security. An enterprise-managed setup says so, and the SSO URL is `github.com/enterprises/<name>/sso` rather than `github.com/orgs/<org>/sso`. GitHub's docs say enabling enterprise SAML enforcement overrides org-level configs, so it is normally one or the other. Then confirm on a real org that the App can read `externalIdentities` (`ghprov github check` prints how many members have a linked identity). If SAML is actually enterprise-level, the options are:
+    - **Verified-domain emails.** The GraphQL field `User.organizationVerifiedDomainEmails(login: <org>)` returns a member's corporate email for orgs with a verified domain. Whether an App token can read it is unconfirmed, and it likely depends on each person having verified their corporate email on their GitHub account.
+    - **An enterprise-owner classic PAT with only `read:enterprise`**, used only for this read. It is human-owned, needs rotation and a security review, and classic PATs may be restricted by policy.
+    - **Staying provision-only.**
+12. **Concealed members.** The docs say the REST member list includes concealed members only when the caller is also a member. Verify that an installation token sees every member. The client warns (`no_members_visible`) if it sees none.
+13. **Invitation expiry.** Confirm how expired invitations appear (we read both pending and failed lists), and the exact expiry period.
+14. **GitHub App permissions.** Confirm the minimal set. The client assumes Organization permission "Members" (read and write) covers listing members, invitations and teams, and writing invitations, roles and team membership.
+15. **githubkit and httpx.** githubkit 0.17 prints a deprecation warning that it is moving from `httpx` to `httpx2`. Tests use `respx`, which mocks `httpx`, so a future switch may need a different mocking approach.
 
 ## Alternatives considered
 
@@ -294,6 +313,9 @@ These came from the planning conversation and haven't been independently verifie
 | **Per-user repo collaborators** | Deferred. Teams only for now. |
 | **Near-real-time via Graph change notifications** | Deferred. Needs an always-on endpoint. |
 | **PAT authentication** | Rejected in favor of a GitHub App. |
+| **Reading SAML identities with the App** | Chosen, assuming org-level SAML. Not possible with enterprise-level SAML, per GitHub's docs. |
+| **Verified-domain emails (`organizationVerifiedDomainEmails`)** | Fallback if SAML is enterprise-level. Not implemented. Unconfirmed for App tokens. |
+| **Enterprise-owner classic PAT (`read:enterprise`)** | Fallback only. Human-owned, so it needs rotation and security review. |
 
 ## Development
 
@@ -314,6 +336,14 @@ Entra credentials are chosen with `ENTRA_AUTH_METHOD` (`auto` by default):
 `ENTRA_CLIENT_SECRET` or `ENTRA_CERTIFICATE_PATH` locally, and GitHub Actions OIDC in CI
 (the workflow needs `permissions: id-token: write`, and the Entra app needs a federated
 credential for the repo and environment that runs it).
+
+Verify GitHub access (read-only; needs `GH_APP_ID` and `GH_APP_PRIVATE_KEY` or `GH_APP_PRIVATE_KEY_PATH`):
+
+```bash
+GHPROV_ORGS="org-a org-b" .venv/bin/ghprov github check
+```
+
+See [src/ghprov/github/README.md](src/ghprov/github/README.md) for the GitHub client.
 
 ### Entra adapter behavior
 
@@ -340,7 +370,7 @@ The adapter ([src/ghprov/identity/entra.py](src/ghprov/identity/entra.py)) is re
 
 ## Roadmap
 
-Suggested build order. Done so far: step 1, step 4 (Entra adapter), the shared models from step 2, and `ghprov entra check` from step 7.
+Suggested build order. Done so far: step 1, step 4 (Entra adapter), step 5 (GitHub client: reads, writes behind a read-only guard, `ghprov github check`), the shared models from step 2, and `ghprov entra check` from step 7. Next is the diff (step 3), which starts provision-only.
 
 1. Project scaffold (`uv`, `pyproject.toml`, `ruff`, `pytest`).
 2. Pydantic models and config schema (orgs, group naming convention, protected users, thresholds).

@@ -59,7 +59,7 @@ These steps need people outside this repo.
    GHPROV_ORGS="org-a org-b" .venv/bin/ghprov entra check
    ```
 
-7. **Pick the email attribute** by comparing an existing user's SAML identity in GitHub (`NameID`) with their Entra `mail` and `userPrincipalName`.
+7. **Pick the matching attribute** by comparing an existing user's SAML identity in GitHub (`NameID`, username, emails) with their Entra `mail` and `userPrincipalName`. The client keeps all of them, so the choice is made later, in the diff.
 
 ## Testing
 

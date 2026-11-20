@@ -67,3 +67,70 @@ class DesiredState(BaseModel):
     orgs: dict[str, DesiredOrg] = Field(default_factory=dict)
     problems: list[Problem] = Field(default_factory=list)
     fetched_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class Invitation(BaseModel):
+    """A pending or failed organization invitation. `login` is None for email invitations."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: int
+    email: str | None = None
+    login: str | None = None
+    role: Role | None = None  # None for roles we don't manage, such as billing_manager
+    created_at: datetime | None = None
+    failed: bool = False
+    failed_reason: str | None = None
+
+
+class ActualTeam(BaseModel):
+    """A GitHub team. `members` (lowercase logins) is None when we didn't load them."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: int
+    slug: str
+    members: frozenset[str] | None = None
+
+
+class MemberIdentity(BaseModel):
+    """A member's SAML identity as GitHub stores it (all values lowercase).
+
+    Which attribute equals the Entra user's email or UPN depends on how the IdP sends it, so the
+    diff matches against `identifiers()` rather than one chosen field.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    name_id: str | None = None
+    username: str | None = None
+    emails: frozenset[str] = frozenset()
+
+    def identifiers(self) -> frozenset[str]:
+        found = {self.name_id, self.username, *self.emails}
+        return frozenset(value for value in found if value)
+
+
+class ActualOrg(BaseModel):
+    """Current state of one organization. Logins are lowercase.
+
+    `member_identities` holds the SAML identity per login. A member missing from it has no
+    linked SAML identity and could not be matched to an Entra person.
+    """
+
+    members: dict[str, Role] = Field(default_factory=dict)
+    member_identities: dict[str, MemberIdentity] = Field(default_factory=dict)
+    invitations: list[Invitation] = Field(default_factory=list)
+    teams: dict[str, ActualTeam] = Field(default_factory=dict)
+
+
+class ActualState(BaseModel):
+    """What GitHub looks like now.
+
+    Contract: an org absent from `orgs` could not be read (see `problems`) and must not be
+    planned for, mirroring DesiredState.
+    """
+
+    orgs: dict[str, ActualOrg] = Field(default_factory=dict)
+    problems: list[Problem] = Field(default_factory=list)
+    fetched_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
