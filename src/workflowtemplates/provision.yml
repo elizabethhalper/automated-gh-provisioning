@@ -1,0 +1,86 @@
+name: Provision GitHub org membership
+
+# Scheduled runs only PLAN and report. Applying is manual: start this workflow with
+# "apply" checked, and the apply job waits for a reviewer to approve the
+# "provisioning-apply" environment. The apply job re-plans and refuses to run if its plan
+# differs from the plan that was just reviewed.
+
+on:
+  schedule:
+    - cron: "17 * * * *" # hourly, away from the top of the hour when Actions is busiest
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Apply the plan after approval (otherwise this run only plans)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write # lets the jobs get an OIDC token for Entra
+
+# Never run two provisioning runs at once, and never cancel one mid-apply.
+concurrency:
+  group: provision
+  cancel-in-progress: false
+
+env:
+  ENTRA_TENANT_ID: ${{ vars.ENTRA_TENANT_ID }}
+  ENTRA_CLIENT_ID: ${{ vars.ENTRA_CLIENT_ID }}
+  GH_APP_ID: ${{ vars.GH_APP_ID }}
+  GHPROV_ORGS: ${{ vars.GHPROV_ORGS }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    # No required reviewers on this environment. It exists so the Entra federated credential
+    # subject is repo:<owner>/<repo>:environment:provisioning-plan
+    environment: provisioning-plan
+    outputs:
+      has_changes: ${{ steps.plan.outputs.has_changes }}
+      plan_hash: ${{ steps.plan.outputs.plan_hash }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen --no-dev
+      - id: plan
+        env:
+          GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+        run: >
+          uv run ghprov plan
+          --json plan.json
+          --summary "$GITHUB_STEP_SUMMARY"
+          --github-output "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: plan
+          path: plan.json
+          if-no-files-found: ignore
+
+  apply:
+    needs: plan
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.apply && needs.plan.outputs.has_changes == 'true' }}
+    runs-on: ubuntu-latest
+    # Configure required reviewers on this environment. The job waits here for approval, and the
+    # Entra federated credential subject is repo:<owner>/<repo>:environment:provisioning-apply
+    environment: provisioning-apply
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen --no-dev
+      - env:
+          GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          EXPECTED_PLAN_HASH: ${{ needs.plan.outputs.plan_hash }}
+        run: >
+          uv run ghprov apply
+          --yes
+          --expect-plan-hash "$EXPECTED_PLAN_HASH"
+          --audit-log audit.jsonl
+          --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: audit-log
+          path: audit.jsonl
+          if-no-files-found: ignore

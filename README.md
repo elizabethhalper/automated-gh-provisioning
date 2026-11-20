@@ -19,6 +19,7 @@ Automated management of GitHub organization membership, driven by Microsoft Entr
 - [Assumptions](#assumptions)
 - [Open questions and items to verify](#open-questions-and-items-to-verify)
 - [Alternatives considered](#alternatives-considered)
+- [Running in GitHub Actions](#running-in-github-actions)
 - [Development](#development)
 - [Roadmap](#roadmap)
 
@@ -110,6 +111,12 @@ GitHub accounts are personal, users sign in through Oracle, and group data comes
 | 20 | **At most 50 invitations planned per org per run**; the rest are deferred. | Matches GitHub's lower per-org daily cap, and limits the damage if an Entra group is accidentally too broad. |
 | 21 | **When an org's existing members can't be matched, still plan the invites** and warn. | New people still get provisioned. Apply will treat GitHub's "already a member" response as a skip. |
 | 22 | **Matching is exact equality only**, between the Entra email or UPN and any identifier on the SAML identity. Ambiguous matches are left alone. | A wrong match could grant access to the wrong person, so the diff never guesses. |
+| 23 | **Apply re-plans and refuses a plan that differs from the reviewed one** (`--expect-plan-hash`). | State can change between approval and execution, so apply only runs exactly what was reviewed. |
+| 24 | **`apply` refuses a plan of more than 100 actions** (`--max-actions`), before writing anything. | Guards against an accidentally broad Entra group sending a flood of invitations. |
+| 25 | **Scheduled runs only plan.** Applying is manual, behind a required-reviewer environment. | No change reaches GitHub without a person approving it, until trust is built. |
+| 26 | **The first failure in an org stops that org's remaining actions**, and other orgs carry on. | A rate limit or the invitation cap would just repeat. Orgs are independent. |
+
+The apply engine, CLI and workflow have their own decision log in [src/ghprov/apply/README.md](src/ghprov/apply/README.md).
 
 ## Architecture
 
@@ -209,12 +216,12 @@ There are no input files. The interface is Entra.
 1. Add people to the relevant Entra groups, for example `gh-org-a-members`, `gh-org-a-admins` or `gh-org-a-team-platform`. Entra's portal supports bulk adding, which covers the 20-50 user case.
 2. Optional: use **Entra access packages** (Entitlement Management) for a self-service "request access" flow with approval and expiry.
 
-**The tool** (scheduled, or "Run now" through `workflow_dispatch`)
+**The tool** (see [Running in GitHub Actions](#running-in-github-actions))
 
-1. Reads group membership from Microsoft Graph and builds a plan.
-2. Applies safe changes automatically, such as invites that match policy.
-3. Routes removals and large changes through a required-reviewer approval step in GitHub Actions.
-4. Posts a run summary (Slack, Teams or email): invites sent, pending, expired and re-sent, policy violations, and drift in additive teams.
+1. **On a schedule** (hourly), reads group membership from Microsoft Graph and the current state of each org, builds a plan, and reports it in the run's job summary. It never writes.
+2. **To apply**, someone starts the workflow manually with "apply" checked. The apply job waits for a reviewer to approve the `provisioning-apply` environment, re-plans, and refuses to run if the plan differs from the one that was reviewed.
+3. Every action is recorded in an audit log, kept as a run artifact.
+4. A run summary goes to the Actions job summary. Slack, Teams or email notifications are not built (see open questions).
 
 **New member**
 
@@ -223,23 +230,31 @@ There are no input files. The interface is Entra.
 3. Authenticates through Oracle SSO when first accessing the org.
 4. The tool confirms the SAML linkage matches the intended person.
 
-**Offboarding:** removing someone from the Entra group, or disabling them, removes them from the org on the next run, subject to the circuit breaker and approval gate.
+**Offboarding:** not automated yet. This version only adds people. Removing someone from an Entra group, or disabling them, currently only shows up as a finding (`unexpected_members`) in the plan.
 
-### Example CLI
+### Commands
 
 ```
-$ ghprov plan
-org-a   + invite     jane.doe@corp.com  (member, teams: platform, sre)
-org-b   + invite     sam.lee@corp.com   (member, team: data)
-org-c   ! VIOLATION  pat.kim@corp.com   not allowed in org-c (groups: gh-org-a-members)
-org-a   ~ re-invite  old.invite@corp.com  (invitation expired)
-Summary: 38 invites, 1 re-invite, 0 removals, 1 policy violation   [dry-run]
+$ ghprov plan --org org-a --org org-b
+org-a                + invite jane.doe@corp.com as member, teams: platform, sre (not a member of the org)
+org-b                + invite sam.lee@corp.com as member, teams: data (not a member of the org)
+org-a                + add pat.kim-gh to team platform (in the Entra team group)
+Plan: 3 action(s) (1 add_to_team, 2 invite). Plan hash: 9f2c1a7e0b...
+[warning] org-a: pending_invitation_role_differs: old.invite@corp.com has a pending invitation as member but Entra says admin. ...
+[info] org-a: invitations_pending: 2 invited person(s) have not accepted yet (a@corp.com, b@corp.com). ...
 
-$ ghprov apply
-$ ghprov status        # pending / accepted / SAML-linked / stuck
+$ ghprov apply --org org-a --org org-b        # same plan, then asks "Apply 3 action(s)?"
+$ ghprov status --org org-a                    # pending and failed invitations, with their age
 ```
 
-The command names above are illustrative and not final.
+| Command | What it does |
+|---|---|
+| `plan` | Reads Entra and GitHub and prints the plan and every problem. Read-only. `--json`, `--summary` and `--github-output` write the plan, a Markdown summary and Actions outputs. |
+| `apply` | Does the same, then checks the plan is safe and writes it. Asks for confirmation unless `--yes`. `--expect-plan-hash` refuses a plan that differs from the reviewed one, `--max-actions` (default 100) refuses a plan that is too large, and `--audit-log` records each action. |
+| `status` | Pending and failed invitations per org with their age, to spot people who never accept. Read-only. |
+| `entra check`, `github check` | Verify access to each system and show what was read. |
+
+Exit codes: **0** success, **1** the run finished but something is wrong (an org couldn't be read, or an action failed), **2** the run was refused or failed outright (bad config, a changed plan, a plan over the limit).
 
 ### "Right org" verification
 
@@ -250,15 +265,24 @@ For each user, the tool checks two things and reports them as separate plan acti
 
 ## Safety guardrails
 
-- **Dry-run by default.** Applying requires an explicit flag.
-- **Deletion circuit breaker.** Abort if more than N users (or N%) would be removed in one run. This protects against an empty or failed Entra response wiping an org.
+Built:
+
+- **`plan` is the dry run, and it never writes.** Only `apply` creates a client that can write, and writes are refused on any other client.
+- **Apply asks for confirmation** locally, and in CI is gated by a reviewer-approved environment.
+- **Apply only runs the reviewed plan.** `--expect-plan-hash` refuses a plan that changed since review.
+- **Action circuit breaker.** `apply` refuses a plan with more than 100 actions (`--max-actions`), before writing anything. The plan also caps invitations at 50 per org per run.
+- **Fail closed.** If Entra returns an error or a suspiciously small result, the affected orgs are skipped or the run aborts.
+- **Idempotent plans.** Applying a plan and planning again yields nothing, which the property tests check.
+- **Structured audit log** (JSON Lines) of every applied action, written as each one happens.
+- **Failures stay contained.** The first real failure in an org stops that org, and other orgs carry on.
+- **Rate limiting.** Writes are serialized and paced, and GitHub's invitation caps are respected.
+- **No concurrent runs.** The workflow uses a `concurrency` group that never cancels a run in progress.
+
+Not built yet (they belong to removals, which don't exist yet):
+
+- **Deletion circuit breaker.** Abort if more than N users (or N%) would be removed in one run.
 - **Protected list.** Break-glass owners and bots are never removed.
-- **Per-org opt-in**, with a report-only mode for each org.
-- **Idempotent actions.** Running twice yields no changes the second time.
-- **Structured audit log** (JSON) of every planned and applied action.
-- **Rate limiting.** Serialize writes, back off on secondary rate limits, and respect GitHub's cap on invitations per day. The plan already caps invitations at 50 per org per run.
-- **Approval gate** in Actions for removals and large plans.
-- **Fail closed.** If Entra returns an error or a suspiciously small result, do nothing.
+- **Per-org opt-in** with a report-only mode for each org.
 
 ## Testing strategy
 
@@ -303,6 +327,10 @@ These came from the planning conversation and haven't been independently verifie
 13. **Invitation expiry.** Confirm how expired invitations appear (we read both pending and failed lists), and the exact expiry period.
 14. **GitHub App permissions.** Confirm the minimal set. The client assumes Organization permission "Members" (read and write) covers listing members, invitations and teams, and writing invitations, roles and team membership.
 15. **githubkit and httpx.** githubkit 0.17 prints a deprecation warning that it is moving from `httpx` to `httpx2`. Tests use `respx`, which mocks `httpx`, so a future switch may need a different mocking approach.
+16. **"Already a member" wording.** Apply treats a 422 from the invite endpoint as a skip when its details mention that the person is already in the org. The exact text GitHub sends isn't confirmed, so the match is loose. Verify on a real org, and tighten it.
+17. **First real workflow run.** The workflow has only been structure-tested. Watch the first plan-only runs, then the first approved apply, closely. Confirm the Entra federated credentials match the two environment subjects.
+18. **A plan with an error blocks apply.** One unreadable org holds up all orgs in CI. Decide whether to keep that, or let apply proceed for healthy orgs.
+19. **Apply cap scope.** The 100-action cap is global and the 50-invite cap is per org, both configurable. Revisit them after real runs.
 
 ## Alternatives considered
 
@@ -321,6 +349,32 @@ These came from the planning conversation and haven't been independently verifie
 | **Reading SAML identities with the App** | Chosen, assuming org-level SAML. Not possible with enterprise-level SAML, per GitHub's docs. |
 | **Verified-domain emails (`organizationVerifiedDomainEmails`)** | Fallback if SAML is enterprise-level. Not implemented. Unconfirmed for App tokens. |
 | **Enterprise-owner classic PAT (`read:enterprise`)** | Fallback only. Human-owned, so it needs rotation and security review. |
+
+## Running in GitHub Actions
+
+The workflow is a **template**: [src/workflowtemplates/provision.yml](src/workflowtemplates/provision.yml). It does nothing until someone with the right permissions copies it into `.github/workflows/`. Read [src/workflowtemplates/README.md](src/workflowtemplates/README.md) first. It says who should do that, why, how to get the permissions, and how to push without the `workflow` scope error. Once activated, it has two jobs:
+
+| Job | Runs | Does |
+|---|---|---|
+| `plan` | Every hour, and on manual start | `ghprov plan`: writes the plan to the job summary and exposes `has_changes` and `plan_hash`. Never writes to GitHub. |
+| `apply` | Only on a **manual** start with "apply" checked, and only if the plan has changes | Waits for a reviewer to approve the `provisioning-apply` environment, then runs `ghprov apply --expect-plan-hash`. Refuses if the re-plan differs from the reviewed plan. Uploads the audit log. |
+
+To use it:
+
+1. **Create two environments** in the repo's settings: `provisioning-plan` (no reviewers) and `provisioning-apply` (add **required reviewers**; they are the approval gate).
+2. **Set repository variables:** `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `GH_APP_ID` and `GHPROV_ORGS` (the orgs to manage, space separated).
+3. **Set the secret `GH_APP_PRIVATE_KEY`** (the App's PEM) on both environments. Scoping it to environments, not the whole repo, keeps it away from other workflows.
+4. **Ask the identity team for two federated credentials** on the Entra app registration, one per job, because each job's OIDC token has a different subject:
+   - `repo:<owner>/<repo>:environment:provisioning-plan`
+   - `repo:<owner>/<repo>:environment:provisioning-apply`
+5. **Review the first plans** for a couple of weeks before ever applying.
+
+Things to know:
+
+- **A plan with an `error` problem fails the `plan` job**, which blocks the `apply` job. Fix the error (or remove that org from `GHPROV_ORGS`) first. This is conservative: one unreadable org holds up all orgs.
+- **The audit log and plan JSON are run artifacts.** They contain emails and logins, so they are subject to your artifact retention settings.
+- **Actions are pinned by version tag**, not commit SHA. Pin to SHAs before relying on this in production.
+- **The workflow has never been run.** A test checks its structure (scheduled runs only plan, apply is gated and uses the hash, secrets aren't hardcoded), but it can't prove the workflow executes.
 
 ## Development
 
@@ -350,6 +404,18 @@ GHPROV_ORGS="org-a org-b" .venv/bin/ghprov github check
 
 See [src/ghprov/github/README.md](src/ghprov/github/README.md) for the GitHub client.
 
+Day to day (read-only unless you run `apply`):
+
+```bash
+export GHPROV_ORGS="org-a org-b"
+.venv/bin/ghprov plan                       # what would change
+.venv/bin/ghprov plan --json plan.json      # and save it
+.venv/bin/ghprov status                     # pending and failed invitations
+.venv/bin/ghprov apply --audit-log audit.jsonl   # asks to confirm, then writes
+```
+
+Useful settings (flag or environment variable): `--max-invites-per-org` / `GHPROV_MAX_INVITES_PER_ORG` (default 50, 0 for no cap), `--max-actions` / `GHPROV_MAX_ACTIONS` (default 100, 0 for no limit), and `--plan-promotions` / `GHPROV_PLAN_PROMOTIONS` (default off). See [src/ghprov/apply/README.md](src/ghprov/apply/README.md).
+
 ### Entra adapter behavior
 
 The adapter ([src/ghprov/identity/entra.py](src/ghprov/identity/entra.py)) is read-only and fails closed:
@@ -375,15 +441,16 @@ The adapter ([src/ghprov/identity/entra.py](src/ghprov/identity/entra.py)) is re
 
 ## Roadmap
 
-Suggested build order. Done so far: step 1, step 3 (the diff, provision-only, with property tests), step 4 (Entra adapter), step 5 (GitHub client: reads, writes behind a read-only guard, `ghprov github check`), the shared models from step 2, and `ghprov entra check` from step 7. Next is the apply engine (step 6) and the `plan` and `apply` commands.
+Suggested build order. Steps 1 to 8 are built and tested against mocks and fakes, but **have never run against a real tenant, org or Actions runner**. What's left is verification on real systems (see open questions), then notifications, removals and the later items.
 
-1. Project scaffold (`uv`, `pyproject.toml`, `ruff`, `pytest`).
-2. Pydantic models and config schema (orgs, group naming convention, protected users, thresholds).
-3. Pure `diff()` and its tests, including property tests.
-4. Entra adapter (Microsoft Graph, group discovery by naming convention).
-5. GitHub client wrapper (App auth, REST, GraphQL for SAML linkage, pagination, rate limits).
-6. Apply engine with audit logging and the circuit breaker.
-7. CLI (`plan`, `apply`, `status`).
-8. GitHub Actions workflow (scheduled run, manual dispatch, approval environment).
-9. Notifications and drift reporting.
-10. Later: move selected teams to `authoritative`, consider event-driven runs, and consider per-user repo access.
+1. Project scaffold (`uv`, `pyproject.toml`, `ruff`, `pytest`). Done.
+2. Pydantic models and config schema. Done, except protected users and removal thresholds, which wait for removals.
+3. Pure `diff()` and its tests, including property tests. Done (provision-only).
+4. Entra adapter (Microsoft Graph, group discovery by naming convention). Done.
+5. GitHub client wrapper (App auth, REST, GraphQL for SAML identities, pagination, rate limits). Done.
+6. Apply engine with audit logging and the action circuit breaker. Done. The deletion breaker waits for removals.
+7. CLI (`plan`, `apply`, `status`, plus `entra check` and `github check`). Done.
+8. GitHub Actions workflow (scheduled plan, manual apply, approval environment). Written and structure-tested, not run.
+9. Notifications (Slack, Teams or email) and richer drift reporting.
+10. Removals, once member matching is verified on real orgs, with a deletion circuit breaker and a protected-users list.
+11. Later: move selected teams to `authoritative`, consider event-driven runs, and consider per-user repo access.

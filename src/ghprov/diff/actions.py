@@ -5,6 +5,8 @@ There are deliberately no removal or cancellation actions: this version only add
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
 from typing import Annotated, Literal
 
@@ -73,3 +75,15 @@ class Plan(BaseModel):
 
     def counts(self) -> dict[str, int]:
         return dict(Counter(action.kind for action in self.actions))
+
+    def digest(self) -> str:
+        """A stable fingerprint of the actions, for "apply exactly what was reviewed".
+
+        Findings are excluded: they don't change what gets executed.
+        """
+        payload = json.dumps(
+            [action.model_dump(mode="json") for action in self.actions],
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode()).hexdigest()

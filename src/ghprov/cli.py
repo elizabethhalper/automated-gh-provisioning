@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any
 
 import typer
 from typer.core import TyperGroup
 
+from ghprov.apply.audit import AuditLog
+from ghprov.apply.engine import (
+    DEFAULT_MAX_ACTIONS,
+    ApplyResult,
+    apply_plan,
+    ensure_expected_plan,
+    ensure_within_cap,
+)
 from ghprov.config import load_settings
+from ghprov.diff.planner import PlanOptions
 from ghprov.errors import GhprovError
 from ghprov.github.app import GitHubAppClients, GitHubAppSettings
 from ghprov.github.client import GitHubOrgs
@@ -16,6 +28,17 @@ from ghprov.identity.auth import EntraSettings, build_credential, graph_token_pr
 from ghprov.identity.entra import EntraSource
 from ghprov.identity.graph import GraphClient
 from ghprov.models import Problem, Severity
+from ghprov.pipeline import Snapshot, build_snapshot
+from ghprov.report import (
+    action_line,
+    has_errors,
+    plan_json,
+    plan_summary_line,
+    problem_line,
+    sort_problems,
+    status_lines,
+    summary_markdown,
+)
 
 
 class _ErrorBoundaryGroup(TyperGroup):
@@ -49,35 +72,125 @@ OrgOption = Annotated[
         help="GitHub org to manage. Repeat, or set GHPROV_ORGS (space separated).",
     ),
 ]
+MaxInvitesOption = Annotated[
+    int,
+    typer.Option(
+        "--max-invites-per-org",
+        envvar="GHPROV_MAX_INVITES_PER_ORG",
+        min=0,
+        help="Invitations planned per org per run; the rest wait for the next run. 0 means no cap.",
+    ),
+]
+PromotionsOption = Annotated[
+    bool,
+    typer.Option(
+        "--plan-promotions/--report-promotions",
+        envvar="GHPROV_PLAN_PROMOTIONS",
+        help="Plan member-to-owner promotions, or only report them (the default).",
+    ),
+]
+JsonOption = Annotated[
+    Path | None, typer.Option("--json", help="Write the plan to this file as JSON.")
+]
+SummaryOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--summary", help="Append a Markdown summary to this file ($GITHUB_STEP_SUMMARY)."
+    ),
+]
+OutputOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--github-output",
+        help="Append has_changes, plan_hash and action_count to this file ($GITHUB_OUTPUT).",
+    ),
+]
+MaxActionsOption = Annotated[
+    int,
+    typer.Option(
+        "--max-actions",
+        envvar="GHPROV_MAX_ACTIONS",
+        min=0,
+        help="Refuse to apply a plan with more actions than this. 0 means no limit.",
+    ),
+]
 
 
-def _print_problems(problems: Sequence[Problem]) -> None:
-    """Print every problem, and exit 1 if any is an error (the run is only partly usable)."""
+def _show_problems(problems: Sequence[Problem]) -> bool:
+    """Print every problem, errors first. Returns whether any is an error."""
     colors = {
         Severity.ERROR: typer.colors.RED,
         Severity.WARNING: typer.colors.YELLOW,
         Severity.INFO: None,
     }
-    for problem in problems:
-        typer.secho(
-            f"[{problem.severity}] {problem.code}: {problem.message}", fg=colors[problem.severity]
-        )
-    if any(p.severity == Severity.ERROR for p in problems):
+    for problem in sort_problems(problems):
+        typer.secho(problem_line(problem), fg=colors[problem.severity])
+    return has_errors(problems)
+
+
+def _print_problems(problems: Sequence[Problem]) -> None:
+    """Print every problem, and exit 1 if any is an error (the run is only partly usable)."""
+    if _show_problems(problems):
         raise typer.Exit(1)
+
+
+def _identity_source(orgs: Sequence[str]) -> EntraSource:
+    settings = load_settings(EntraSettings)
+    client = GraphClient(graph_token_provider(build_credential(settings)))
+    return EntraSource(
+        client,
+        orgs,
+        email_attribute=settings.email_attribute,
+        include_guests=settings.include_guests,
+        group_prefix=settings.group_prefix,
+    )
+
+
+def _github_orgs(*, allow_writes: bool) -> GitHubOrgs:
+    """Only `apply` ever asks for a client that can write."""
+    clients = GitHubAppClients.from_settings(load_settings(GitHubAppSettings))
+    return GitHubOrgs.from_app(clients, allow_writes=allow_writes)
+
+
+def _snapshot(orgs: Sequence[str], max_invites_per_org: int, plan_promotions: bool) -> Snapshot:
+    options = PlanOptions(
+        max_invites_per_org=max_invites_per_org or None, plan_promotions=plan_promotions
+    )
+    return build_snapshot(_identity_source(orgs), _github_orgs(allow_writes=False), orgs, options)
+
+
+def _show_plan(snapshot: Snapshot) -> bool:
+    """Print the plan and every problem. Returns whether any problem is an error."""
+    for action in snapshot.plan.actions:
+        typer.echo(action_line(action))
+    typer.echo(plan_summary_line(snapshot.plan))
+    return _show_problems(snapshot.problems)
+
+
+def _write_outputs(
+    snapshot: Snapshot,
+    applied: ApplyResult | None,
+    json_path: Path | None,
+    summary_path: Path | None,
+    output_path: Path | None,
+) -> None:
+    plan = snapshot.plan
+    if json_path is not None:
+        json_path.write_text(json.dumps(plan_json(snapshot), indent=2) + "\n", encoding="utf-8")
+    if summary_path is not None:
+        with summary_path.open("a", encoding="utf-8") as handle:
+            handle.write(summary_markdown(snapshot, applied))
+    if output_path is not None:
+        with output_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"has_changes={'false' if plan.is_empty else 'true'}\n")
+            handle.write(f"plan_hash={plan.digest()}\n")
+            handle.write(f"action_count={len(plan.actions)}\n")
 
 
 @entra_app.command("check")
 def entra_check(org: OrgOption) -> None:
     """Read Entra groups and print what would be treated as desired state."""
-    settings = load_settings(EntraSettings)
-    client = GraphClient(graph_token_provider(build_credential(settings)))
-    state = EntraSource(
-        client,
-        org,
-        email_attribute=settings.email_attribute,
-        include_guests=settings.include_guests,
-        group_prefix=settings.group_prefix,
-    ).fetch_desired()
+    state = _identity_source(org).fetch_desired()
 
     for name, desired in sorted(state.orgs.items()):
         admins = sum(1 for role in desired.roles.values() if role == "admin")
@@ -91,8 +204,7 @@ def entra_check(org: OrgOption) -> None:
 @github_app.command("check")
 def github_check(org: OrgOption) -> None:
     """Read each org through the GitHub App (read-only) and print what was found."""
-    clients = GitHubAppClients.from_settings(load_settings(GitHubAppSettings))
-    state = GitHubOrgs.from_app(clients).fetch_actual(org)
+    state = _github_orgs(allow_writes=False).fetch_actual(org)
 
     for name, actual in sorted(state.orgs.items()):
         admins = sum(1 for role in actual.members.values() if role == "admin")
@@ -104,4 +216,81 @@ def github_check(org: OrgOption) -> None:
             f"SAML identities for {len(actual.member_identities)}/{len(actual.members)} members"
         )
 
+    _print_problems(state.problems)
+
+
+@app.command("plan")
+def plan_command(
+    org: OrgOption,
+    max_invites_per_org: MaxInvitesOption = 50,
+    plan_promotions: PromotionsOption = False,
+    json_path: JsonOption = None,
+    summary: SummaryOption = None,
+    github_output: OutputOption = None,
+) -> None:
+    """Show what would change. Read-only: nothing is written to GitHub."""
+    snapshot = _snapshot(org, max_invites_per_org, plan_promotions)
+    failed = _show_plan(snapshot)
+    _write_outputs(snapshot, None, json_path, summary, github_output)
+    if failed:
+        raise typer.Exit(1)
+
+
+@app.command("apply")
+def apply_command(
+    org: OrgOption,
+    yes: Annotated[bool, typer.Option("--yes", help="Don't ask for confirmation.")] = False,
+    expect_plan_hash: Annotated[
+        str | None,
+        typer.Option(
+            "--expect-plan-hash",
+            help="Refuse to apply unless the plan hash matches the one that was reviewed.",
+        ),
+    ] = None,
+    max_actions: MaxActionsOption = DEFAULT_MAX_ACTIONS,
+    audit_log: Annotated[
+        Path | None, typer.Option("--audit-log", help="Append one JSON line per action here.")
+    ] = None,
+    max_invites_per_org: MaxInvitesOption = 50,
+    plan_promotions: PromotionsOption = False,
+    json_path: JsonOption = None,
+    summary: SummaryOption = None,
+    github_output: OutputOption = None,
+) -> None:
+    """Plan, check it is safe, then write the changes to GitHub."""
+    snapshot = _snapshot(org, max_invites_per_org, plan_promotions)
+    failed = _show_plan(snapshot)
+    plan = snapshot.plan
+
+    if expect_plan_hash is not None:
+        ensure_expected_plan(plan, expect_plan_hash)
+    ensure_within_cap(plan, max_actions or None)
+
+    result: ApplyResult | None = None
+    if plan.is_empty:
+        typer.echo("Nothing to apply.")
+    else:
+        if not yes:
+            typer.confirm(f"Apply {len(plan.actions)} action(s)?", abort=True)
+        result = apply_plan(
+            plan,
+            _github_orgs(allow_writes=True),
+            AuditLog(audit_log),
+            max_actions=max_actions or None,
+        )
+        counts = ", ".join(f"{n} {kind}" for kind, n in sorted(result.counts().items()))
+        typer.echo(f"Applied: {counts}.")
+        failed = _show_problems(result.problems()) or failed
+
+    _write_outputs(snapshot, result, json_path, summary, github_output)
+    if failed:
+        raise typer.Exit(1)
+
+
+@app.command("status")
+def status_command(org: OrgOption) -> None:
+    """Show pending and failed invitations with their age (read-only)."""
+    state = _github_orgs(allow_writes=False).fetch_actual(org)
+    for line in status_lines(state, datetime.now(UTC)):
+        typer.echo(line)
     _print_problems(state.problems)

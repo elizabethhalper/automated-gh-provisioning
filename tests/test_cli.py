@@ -159,7 +159,7 @@ def test_github_check_prints_a_summary_and_exits_1_on_org_errors(
             return state
 
     monkeypatch.setattr(GitHubAppClients, "from_settings", lambda settings: object())
-    monkeypatch.setattr(GitHubOrgs, "from_app", lambda clients: StubOrgs())
+    monkeypatch.setattr(GitHubOrgs, "from_app", lambda clients, **kwargs: StubOrgs())
 
     result = runner.invoke(
         cli.app,
@@ -172,4 +172,4 @@ def test_github_check_prints_a_summary_and_exits_1_on_org_errors(
         "org-a: 2 members (1 admins), 1 pending and 1 failed invitations, 1 teams, "
         "SAML identities for 1/2 members"
     ) in result.output
-    assert "[error] app_not_installed" in result.output
+    assert "[error] org-b: app_not_installed" in result.output
